@@ -1,5 +1,8 @@
 # Local browser interface
 
+The deployed interface is available at
+[nabekhan.github.io/to-userscript](https://nabekhan.github.io/to-userscript/).
+
 The web interface in `web/` performs conversion in the browser. It has no
 upload endpoint and does not call a conversion API. A dedicated Web Worker
 unpacks the selected archive, builds an in-memory extension file map, runs the

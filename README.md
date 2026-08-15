@@ -12,6 +12,11 @@ they worked.
 
 ## Local browser app
 
+Use the hosted converter at
+**[nabekhan.github.io/to-userscript](https://nabekhan.github.io/to-userscript/)**,
+or run the same static app locally. In both cases, conversion stays in the
+browser; there is no upload or conversion server.
+
 The static web interface accepts ZIP, XPI, CRX2, CRX3, and unpacked-folder input.
 Archive reading, analysis, and conversion run in a dedicated browser worker;
 extension files are never uploaded. It exports both the `.user.js` artifact and
