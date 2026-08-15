@@ -4,7 +4,16 @@ const yargs = require("yargs/yargs");
 const { hideBin } = require("yargs/helpers");
 const path = require("path");
 const chalk = require("chalk");
+const debug = require("debug");
 const workflow = require("./workflow");
+
+function enableVerboseLogging(verbose) {
+  if (verbose) {
+    debug.enable("to-userscript:*");
+  }
+
+  return verbose;
+}
 
 async function main() {
   try {
@@ -41,6 +50,16 @@ async function main() {
               describe: "Build target type",
               choices: ["userscript", "vanilla"],
               default: "userscript",
+            })
+            .option("compatibility-report", {
+              describe: "Write the static compatibility report as JSON",
+              type: "string",
+            })
+            .option("fail-on-blocked", {
+              describe:
+                "Do not write output when required APIs are unsupported",
+              type: "boolean",
+              default: false,
             })
             .option("locale", {
               alias: "l",
@@ -79,7 +98,7 @@ async function main() {
             }
             process.exit(1);
           }
-        }
+        },
       )
       .command(
         "download <source>",
@@ -127,7 +146,7 @@ async function main() {
             }
             process.exit(1);
           }
-        }
+        },
       )
       .command(
         "require <userscript>",
@@ -148,20 +167,21 @@ async function main() {
           } catch (error) {
             console.error(
               chalk.red("Failed to generate require block:"),
-              error.message
+              error.message,
             );
             if (process.env.DEBUG) {
               console.error(error.stack);
             }
             process.exit(1);
           }
-        }
+        },
       )
       .option("verbose", {
         alias: "v",
-        describe: "Enable verbose logging",
+        describe: "Enable to-userscript debug logging",
         type: "boolean",
         global: true,
+        coerce: enableVerboseLogging,
       })
       .help()
       .alias("help", "h")
@@ -169,7 +189,7 @@ async function main() {
       .alias("version", "V")
       .example([
         [
-          '$0 convert "https://chrome.google.com/webstore/detail/..." -o material-design-fileicons.user.js --minify',
+          '$0 convert "https://chromewebstore.google.com/detail/name/abcdefghijklmnopqrstuvwxyzabcdef" -o material-design-fileicons.user.js --minify',
           "Convert from Chrome Web Store with minification",
         ],
         [
@@ -189,7 +209,7 @@ async function main() {
           "Download an extension from the Firefox store",
         ],
         [
-          '$0 download "https://chrome.google.com/webstore/detail/..." --extract --locale en',
+          '$0 download "https://chromewebstore.google.com/detail/name/abcdefghijklmnopqrstuvwxyzabcdef" --extract --locale en',
           "Download and extract an extension, using English for the folder name",
         ],
         [

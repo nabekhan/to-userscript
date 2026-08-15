@@ -1,6 +1,5 @@
 // Other globals currently defined at this spot: SCRIPT_NAME, _log, _warn, _error
 const INJECTED_MANIFEST = {{INJECTED_MANIFEST}};
-const CONTENT_SCRIPT_CONFIGS_FOR_MATCHING = {{CONTENT_SCRIPT_CONFIGS_FOR_MATCHING_ONLY}};
 const OPTIONS_PAGE_PATH = {{OPTIONS_PAGE_PATH}};
 const POPUP_PAGE_PATH = {{POPUP_PAGE_PATH}};
 const EXTENSION_ICON = {{EXTENSION_ICON}};
@@ -93,6 +92,7 @@ function _getMimeTypeFromPath(p) {
     html: "text/html",
     htm: "text/html",
     js: "text/javascript",
+    mjs: "text/javascript",
     css: "text/css",
     json: "application/json",
     png: "image/png",
@@ -112,9 +112,31 @@ function _getMimeTypeFromPath(p) {
 }
 
 function _isTextAsset(ext) {
-  return ["html", "htm", "js", "css", "json", "svg", "txt", "xml"].includes(
-    ext
-  );
+  return [
+    "html",
+    "htm",
+    "js",
+    "mjs",
+    "css",
+    "json",
+    "svg",
+    "txt",
+    "xml",
+  ].includes(ext);
+}
+
+function _textAssetToBase64(value) {
+  const bytes = new TextEncoder().encode(String(value));
+  const chunks = [];
+  const chunkSize = 32 * 1024;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    chunks.push(
+      String.fromCharCode(
+        ...bytes.subarray(offset, Math.min(bytes.length, offset + chunkSize)),
+      ),
+    );
+  }
+  return btoa(chunks.join(""));
 }
 
 function _createAssetUrl(path = "") {
@@ -139,7 +161,7 @@ function _createAssetUrl(path = "") {
     return URL.createObjectURL(blob);
   } else {
     if (_isTextAsset(ext)) {
-      return `data:${mime};base64,${btoa(assetData)}`;
+      return `data:${mime};base64,${_textAssetToBase64(assetData)}`;
     } else {
       return `data:${mime};base64,${assetData}`;
     }
@@ -208,356 +230,445 @@ function _isWebAccessibleResource(resourcePath, webAccessibleResources) {
   return false;
 }
 
-window._matchGlobPattern = _matchGlobPattern;
-window._isWebAccessibleResource = _isWebAccessibleResource;
-
 // This function contains all the CSS injection and JS execution,
 // ordered by run_at timing internally using await.
 {{COMBINED_EXECUTION_LOGIC}}
 
-// --- Event Listener (No changes needed here) ---
-window.addEventListener("message", (event) => {
-  if (event.data.type === "openOptionsPage") {
-    openOptionsPage();
-  }
-  if (event.data.type === "openPopupPage") {
-    openPopupPage();
-  }
-  if (event.data.type === "closeOptionsPage") {
-    closeOptionsModal();
-  }
-  if (event.data.type === "closePopupPage") {
-    closePopupModal();
-  }
-});
+// --- Sandboxed popup/options UI
+const TO_USERSCRIPT_OPEN_MODALS = new Map();
+const TO_USERSCRIPT_MODAL_STYLES = [
+  ":host { all: initial; position: fixed; inset: 0; z-index: 2147483646; }",
+  ".backdrop { box-sizing: border-box; position: fixed; inset: 0; display: flex;",
+  "  align-items: center; justify-content: center; padding: 20px;",
+  "  background: rgba(0, 0, 0, .18); backdrop-filter: blur(3px);",
+  "  color: #202124; font: 14px -apple-system, BlinkMacSystemFont, sans-serif; }",
+  ".modal { box-sizing: border-box; display: flex; flex-direction: column;",
+  "  width: min(1200px, calc(100vw - 40px)); height: min(800px, calc(100vh - 40px));",
+  "  overflow: hidden; border: 1px solid rgba(0, 0, 0, .45); border-radius: 12px;",
+  "  background: #fff; box-shadow: 0 20px 60px rgba(0, 0, 0, .28); }",
+  ".modal.popup { width: min(420px, calc(100vw - 32px));",
+  "  height: min(620px, calc(100vh - 32px)); }",
+  ".header { box-sizing: border-box; display: flex; align-items: center;",
+  "  min-height: 46px; padding: 7px 8px 7px 14px; gap: 9px;",
+  "  border-bottom: 1px solid #d8dadd; background: #f7f8f9; }",
+  ".icon { width: 20px; height: 20px; object-fit: contain; }",
+  ".title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis;",
+  "  white-space: nowrap; font-weight: 600; }",
+  ".close { box-sizing: border-box; width: 32px; height: 32px; border: 0;",
+  "  border-radius: 8px; color: #303134; background: transparent;",
+  "  font: 24px/1 sans-serif; cursor: pointer; }",
+  ".close:hover { background: rgba(0, 0, 0, .08); }",
+  ".close:focus-visible { outline: 2px solid #0b57d0; outline-offset: 1px; }",
+  ".status { box-sizing: border-box; padding: 10px 14px; border-bottom: 1px solid #e0b4b4;",
+  "  color: #7a1f1f; background: #fff4f4; font: 13px/1.4 -apple-system, BlinkMacSystemFont, sans-serif; }",
+  "iframe { box-sizing: border-box; min-height: 0; flex: 1; width: 100%;",
+  "  border: 0; background: #fff; }",
+].join("\n");
 
-// --- Refactored Modal Closing Functions (Promise-based) ---
+function _isToUserscriptTopFrame() {
+  try {
+    return window.top === window;
+  } catch (error) {
+    // Accessing window.top can fail in a cross-origin child frame.
+    return false;
+  }
+}
+
+function _getToUserscriptPageBus() {
+  return TO_USERSCRIPT_EVENT_BUSES.get(
+    String(INJECTED_MANIFEST._id) + ":page",
+  );
+}
+
+function _createToUserscriptBridgeHandshakeToken() {
+  if (
+    typeof crypto === "undefined" ||
+    typeof crypto.getRandomValues !== "function"
+  ) {
+    throw new Error("Secure randomness is required for embedded extension pages");
+  }
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(
+    "",
+  );
+}
+
+function _unregisterModalBridge(record) {
+  if (!record) return;
+  clearTimeout(record.readyTimer);
+  if (record.bridgeLoadHandler) {
+    record.iframe.removeEventListener("load", record.bridgeLoadHandler);
+  }
+  if (record.bridgePort) {
+    if (record.bridgeHandshakeListener) {
+      record.bridgePort.removeEventListener(
+        "message",
+        record.bridgeHandshakeListener,
+      );
+    }
+    if (record.bridgeUiListener) {
+      record.bridgePort.removeEventListener("message", record.bridgeUiListener);
+    }
+    _unregisterToUserscriptAbstractionPort(record.bridgePort);
+    _getToUserscriptPageBus()?.removeTrustedPort(record.bridgePort);
+    record.bridgePort.close();
+  }
+  record.bridgePeerPort?.close();
+  record.bridgePort = null;
+  record.bridgePeerPort = null;
+  record.bridgeHandshakeListener = null;
+  record.bridgeUiListener = null;
+  record.bridgeLoadHandler = null;
+  record.sourceWindow = null;
+}
+
+function _closeToUserscriptModal(type) {
+  const record = TO_USERSCRIPT_OPEN_MODALS.get(type);
+  if (!record) return Promise.resolve();
+
+  TO_USERSCRIPT_OPEN_MODALS.delete(type);
+  _unregisterModalBridge(record);
+  try {
+    record.iframe.srcdoc = "";
+  } catch (error) {
+    _warn("Unable to clear embedded extension page:", error);
+  }
+  record.host.remove();
+  return Promise.resolve();
+}
 
 function closeOptionsModal() {
-  return new Promise((resolve) => {
-    const DURATION = 100;
-    const backdrop = document.getElementById("extension-options-backdrop");
-    const modal = document.getElementById("extension-options-modal");
-
-    if (!backdrop || !modal) {
-      return resolve();
-    }
-
-    modal.style.animation = `modalCloseAnimation ${DURATION / 1000}s ease-out forwards`;
-    backdrop.style.animation = `backdropFadeOut ${DURATION / 1000}s ease-out forwards`;
-
-    setTimeout(() => {
-      if (confirm("Close options and reload the page?")) {
-        window.location.reload(); // Note: This will stop further execution
-      } else {
-        backdrop.remove();
-      }
-      resolve();
-    }, DURATION);
-  });
+  return _closeToUserscriptModal("options");
 }
 
 function closePopupModal() {
-  return new Promise((resolve) => {
-    const DURATION = 100;
-    const backdrop = document.getElementById("extension-popup-backdrop");
-    const modal = document.getElementById("extension-popup-modal");
-
-    if (!backdrop || !modal) {
-      return resolve();
-    }
-
-    modal.style.animation = `modalCloseAnimation ${DURATION / 1000}s ease-out forwards`;
-    backdrop.style.animation = `backdropFadeOut ${DURATION / 1000}s ease-out forwards`;
-
-    setTimeout(() => {
-      backdrop.remove();
-      resolve();
-    }, DURATION);
-  });
+  return _closeToUserscriptModal("popup");
 }
-
-// --- Simplified Public API Functions ---
 
 async function openPopupPage() {
   if (!POPUP_PAGE_PATH || typeof EXTENSION_ASSETS_MAP === "undefined") {
-    _warn("No popup page available.");
+    _warn("No popup page is available.");
     return;
   }
-  await openModal({
+  return openModal({
     type: "popup",
     pagePath: POPUP_PAGE_PATH,
     defaultTitle: "Extension Popup",
-    closeFn: closePopupModal,
   });
 }
 
 async function openOptionsPage() {
   if (!OPTIONS_PAGE_PATH || typeof EXTENSION_ASSETS_MAP === "undefined") {
-    _warn("No options page available.");
+    _warn("No options page is available.");
     return;
   }
-  await openModal({
+  return openModal({
     type: "options",
     pagePath: OPTIONS_PAGE_PATH,
     defaultTitle: "Extension Options",
-    closeFn: closeOptionsModal,
   });
 }
 
-// --- Generic Modal Logic & Style Injection ---
+function _createToUserscriptModalChrome(shadow, config) {
+  const backdrop = document.createElement("div");
+  backdrop.className = "backdrop";
 
-let stylesInjected = false;
-function injectGlobalStyles() {
-  if (stylesInjected) return;
-  stylesInjected = true;
+  const modal = document.createElement("section");
+  modal.className = "modal " + config.type;
+  modal.setAttribute("role", "dialog");
+  modal.setAttribute("aria-modal", "true");
 
-  const styles = `
-        .extension-backdrop {
-            position: fixed;
-            top: 0; left: 0;
-            width: 100vw; height: 100vh;
-            background: rgba(0, 0, 0, 0.13);
-            backdrop-filter: blur(3px);
-            z-index: 2147483646;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            animation: backdropFadeIn 0.3s ease-out forwards;
-        }
+  const header = document.createElement("header");
+  header.className = "header";
 
-        .extension-modal {
-            z-index: 2147483647;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            --background: #ffffff;
-            --rad: 10px;
-            --border: #666;
-            --border-thickness: 2px;
-            display: flex;
-            flex-direction: column;
-            overflow: hidden;
-            animation: modalOpenAnimation 0.3s ease-out forwards;
-        }
+  if (EXTENSION_ICON) {
+    const icon = document.createElement("img");
+    icon.className = "icon";
+    icon.alt = "";
+    icon.src = EXTENSION_ICON;
+    header.appendChild(icon);
+  }
 
-        /* Size specific styles */
-        .extension-modal.popup-size {
-            width: 400px; height: 600px;
-            max-width: calc(100vw - 40px);
-            max-height: calc(100vh - 40px);
-        }
-        .extension-modal.options-size {
-            width: calc(100vw - 80px); height: calc(100vh - 80px);
-            max-width: 1200px;
-            max-height: 800px;
-        }
+  const title = document.createElement("div");
+  title.className = "title";
+  title.textContent = INJECTED_MANIFEST.name || config.defaultTitle;
+  header.appendChild(title);
 
-        /* Common modal components */
-        .extension-modal .modal-header {
-            display: flex; justify-content: space-between; align-items: flex-end;
-            padding: 0 16px; position: relative; flex-shrink: 0;
-        }
-        .extension-modal .tab {
-            padding: 12px 16px; color: #606266;
-            display: flex; align-items: center; gap: 8px;
-            font-size: 14px; cursor: pointer;
-            border-radius: var(--rad) var(--rad) 0 0;
-            transition: background-color 0.2s ease; user-select: none;
-        }
-        .extension-modal .tab.active, .extension-modal .tab.close-button {
-            background-color: var(--background);
-            border: var(--border-thickness) solid var(--border);
-            border-bottom-color: var(--background);
-            margin-bottom: -1px; z-index: 1;
-            color: #303133; font-weight: 500;
-        }
-        .extension-modal .tab.close-button { padding: 8px; }
-        .extension-modal .tab.close-button:hover { background-color: #f5f7fa; }
-        .extension-modal .tab svg { stroke: currentColor; }
-        .extension-modal .tab.active img { width: 16px; height: 16px; }
-        .extension-modal .tab.close-button svg { width: 20px; height: 20px; }
+  const closeButton = document.createElement("button");
+  closeButton.className = "close";
+  closeButton.type = "button";
+  closeButton.textContent = "×";
+  closeButton.setAttribute("aria-label", "Close " + config.defaultTitle);
+  closeButton.addEventListener("click", () =>
+    _closeToUserscriptModal(config.type),
+  );
+  header.appendChild(closeButton);
 
-        .extension-modal .modal-content {
-            flex-grow: 1; position: relative;
-            border-radius: var(--rad); overflow: hidden;
-            bottom: calc(var(--border-thickness) - 1px);
-            border: var(--border-thickness) solid var(--border);
-        }
-        .extension-modal .modal-content iframe {
-            width: 100%; height: 100%; border: 0; background: white;
-        }
+  const iframe = document.createElement("iframe");
+  iframe.title = config.defaultTitle;
+  iframe.referrerPolicy = "no-referrer";
+  iframe.setAttribute(
+    "sandbox",
+    "allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads",
+  );
 
-        /* Animations */
-        @keyframes backdropFadeIn { from { opacity: 0; backdrop-filter: blur(0px); } to { opacity: 1; backdrop-filter: blur(3px); } }
-        @keyframes backdropFadeOut { from { opacity: 1; backdrop-filter: blur(3px); } to { opacity: 0; backdrop-filter: blur(0px); } }
-        @keyframes modalOpenAnimation { from { transform: scaleY(0.8); opacity: 0; } to { transform: scaleY(1); opacity: 1; } }
-        @keyframes modalCloseAnimation { from { transform: scaleY(1); opacity: 1; } to { transform: scaleY(0.8); opacity: 0; } }
-    `;
-  const styleSheet = document.createElement("style");
-  styleSheet.id = "extension-global-styles";
-  styleSheet.innerText = styles;
-  document.head.appendChild(styleSheet);
+  const status = document.createElement("div");
+  status.className = "status";
+  status.hidden = true;
+  status.setAttribute("role", "status");
+
+  backdrop.addEventListener("click", (event) => {
+    if (event.target === backdrop) _closeToUserscriptModal(config.type);
+  });
+  modal.addEventListener("click", (event) => event.stopPropagation());
+
+  modal.append(header, status, iframe);
+  backdrop.appendChild(modal);
+  shadow.appendChild(backdrop);
+  return { iframe, closeButton, status };
 }
 
-async function openModal(config) {
-  injectGlobalStyles();
-
-  const { type, pagePath, defaultTitle, closeFn } = config;
-  const html = EXTENSION_ASSETS_MAP[pagePath];
-  if (!html) {
-    _warn(`${defaultTitle} HTML not found in asset map`);
+function _handleToUserscriptUiPortMessage(record, event) {
+  if (TO_USERSCRIPT_OPEN_MODALS.get(record.type) !== record) return;
+  const message = event.data;
+  if (
+    !message ||
+    message.__toUserscriptUi !== true ||
+    message.channelToken !== TO_USERSCRIPT_CHANNEL_TOKEN
+  ) {
     return;
   }
 
-  const backdropId = `extension-${type}-backdrop`;
-  const modalId = `extension-${type}-modal`;
-  const sizeClass = `${type}-size`;
+  if (message.action === "open-options") openOptionsPage();
+  if (message.action === "open-popup") openPopupPage();
+  if (message.action === "close") _closeToUserscriptModal(record.type);
+  if (message.action === "ready") {
+    record.ready = true;
+    clearTimeout(record.readyTimer);
+    record.status.hidden = true;
+    record.host.setAttribute("data-to-userscript-ui-state", "ready");
+  }
+}
 
-  // --- Smoothly close the other modal if it's open ---
-  const otherType = type === "popup" ? "options" : "popup";
-  const otherBackdrop = document.getElementById(
-    `extension-${otherType}-backdrop`
+function _authenticateToUserscriptModalBridge(record, event) {
+  const message = event.data;
+  if (
+    record.bridgeAuthenticated ||
+    TO_USERSCRIPT_OPEN_MODALS.get(record.type) !== record ||
+    !message ||
+    message.__toUserscriptBridgeReady !== true ||
+    message.channelToken !== TO_USERSCRIPT_CHANNEL_TOKEN
+  ) {
+    return;
+  }
+
+  record.bridgeAuthenticated = true;
+  record.bridgePort.removeEventListener(
+    "message",
+    record.bridgeHandshakeListener,
   );
-  if (otherBackdrop) {
-    // Await the correct close function
-    await (otherType === "popup" ? closePopupModal() : closeOptionsModal());
+  record.bridgeHandshakeListener = null;
+
+  _registerToUserscriptAbstractionPort(
+    record.bridgePort,
+    TO_USERSCRIPT_CHANNEL_TOKEN,
+  );
+  _getToUserscriptPageBus()?.addTrustedPort(record.bridgePort);
+  record.bridgeUiListener = (portEvent) =>
+    _handleToUserscriptUiPortMessage(record, portEvent);
+  record.bridgePort.addEventListener("message", record.bridgeUiListener);
+}
+
+async function openModal(config) {
+  if (!_isToUserscriptTopFrame()) {
+    _warn(config.defaultTitle + " is only available in the top-level page.");
+    return;
   }
 
-  let backdrop = document.getElementById(backdropId);
-  let modal, iframe;
-
-  if (!backdrop) {
-    backdrop = document.createElement("div");
-    backdrop.id = backdropId;
-    backdrop.className = "extension-backdrop";
-
-    modal = document.createElement("div");
-    modal.id = modalId;
-    modal.className = `extension-modal ${sizeClass}`;
-
-    const extensionName = INJECTED_MANIFEST.name || defaultTitle;
-    const iconSrc =
-      EXTENSION_ICON ||
-      "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCIgdmlld0JveD0iMCAwIDI0IDI0IiBzdHJva2Utd2lkdGg9IjIiIGZpbGw9Im5vbmUiIHN0cm9rZT0iY3VycmVudENvbG9yIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiPjxwYXRoIHN0cm9rZT0ibm9uZSIgZD0iTTAgMGgyNHYyNEgweiIgZmlsbD0ibm9uZSIvPjxwYXRoIGQ9Ik00IDdoM2ExIDEgMCAwIDAgMSAtMXYtMWEyIDIgMCAwIDEgNCAwdjFhMSAxIDAgMCAwIDEgMWgzYTEgMSAwIDAgMSAxIDF2M2ExIDEgMCAwIDAgMSAxaDFhMiAyIDAgMCAxIDAgNGgtMWExIDEgMCAwIDAgLTEgMXYzYTEgMSAwIDAgMSAtMSAxaC0zYTEgMSAwIDAgMSAtMSAtMXYtMWEyIDIgMCAwIDAgLTQgMHYxYTEgMSAwIDAgMSAtMSAxaC0zYTEgMSAwIDAgMSAtMSAtMXYtM2ExIDEgMCAwIDEgMSAtMWgxYTIgMiAwIDAgMCAwIC00aC0xYTEgMSAwIDAgMSAtMSAtMXYtM2ExIDEgMCAwIDEgMSAtMSIgLz48L3N2Zz4=";
-
-    modal.innerHTML = `
-            <div class="modal-header">
-                <div class="tab active">
-                    <img src="${iconSrc}" onerror="this.style.display='none'">
-                    <span>${extensionName}</span>
-                </div>
-                <div class="tab close-button">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                       <line x1="18" y1="6" x2="6" y2="18"></line>
-                       <line x1="6" y1="6" x2="18" y2="18"></line>
-                    </svg>
-                </div>
-            </div>
-            <div class="modal-content">
-                <iframe></iframe>
-            </div>
-        `;
-
-    backdrop.appendChild(modal);
-
-    backdrop.addEventListener("click", (e) => {
-      if (e.target === backdrop) closeFn();
-    });
-    modal.querySelector(".close-button").addEventListener("click", closeFn);
-
-    document.body.appendChild(backdrop);
-    iframe = modal.querySelector("iframe");
-  } else {
-    // If it already exists, just make sure it's visible
-    backdrop.style.display = "flex";
-    modal = backdrop.querySelector(".extension-modal");
-    iframe = modal.querySelector("iframe");
+  const html = EXTENSION_ASSETS_MAP[config.pagePath];
+  if (typeof html !== "string") {
+    _warn(config.defaultTitle + " HTML was not found in the asset map.");
+    return;
   }
 
-  // Load content into iframe
+  const otherType = config.type === "popup" ? "options" : "popup";
+  await _closeToUserscriptModal(otherType);
+  if (TO_USERSCRIPT_OPEN_MODALS.has(config.type)) return;
+
+  const host = document.createElement("div");
+  host.setAttribute("data-to-userscript-ui", "");
+  const shadow = host.attachShadow({ mode: "closed" });
+  const style = document.createElement("style");
+  style.textContent = TO_USERSCRIPT_MODAL_STYLES;
+  shadow.appendChild(style);
+
+  const chrome = _createToUserscriptModalChrome(shadow, config);
+  const record = {
+    type: config.type,
+    host,
+    iframe: chrome.iframe,
+    status: chrome.status,
+    sourceWindow: null,
+    bridgePort: null,
+    bridgePeerPort: null,
+    bridgeHandshakeListener: null,
+    bridgeUiListener: null,
+    bridgeLoadHandler: null,
+    bridgeAuthenticated: false,
+    bridgeTransferred: false,
+    ready: false,
+    readyTimer: null,
+  };
+  TO_USERSCRIPT_OPEN_MODALS.set(config.type, record);
+
   try {
-    const polyfillString = generateCompletePolyfillForIframe();
-    const doc = new DOMParser().parseFromString(html, "text/html");
-    const script = doc.createElement("script");
+    const bridgeHandshakeToken = _createToUserscriptBridgeHandshakeToken();
+    const bridgeChannel = new MessageChannel();
+    record.bridgePort = bridgeChannel.port1;
+    record.bridgePeerPort = bridgeChannel.port2;
+    record.bridgeHandshakeListener = (event) =>
+      _authenticateToUserscriptModalBridge(record, event);
+    record.bridgePort.addEventListener(
+      "message",
+      record.bridgeHandshakeListener,
+    );
+    record.bridgePort.start?.();
+
+    const polyfillString = generateCompletePolyfillForIframe(
+      TO_USERSCRIPT_CHANNEL_TOKEN,
+      bridgeHandshakeToken,
+    );
+    const parsed = new DOMParser().parseFromString(html, "text/html");
+    if (!parsed.head) {
+      parsed.documentElement.prepend(parsed.createElement("head"));
+    }
+    const script = parsed.createElement("script");
     script.textContent = polyfillString;
-    doc.head.insertAdjacentElement("afterbegin", script);
-    iframe.srcdoc = doc.documentElement.outerHTML;
-  } catch (e) {
-    _error("Error generating complete polyfill for iframe", e);
-    iframe.srcdoc = html;
-  }
-}
-
-function generateCompletePolyfillForIframe() {
-  const polyfillString = {{UNIFIED_POLYFILL_FOR_IFRAME}}
-  let newMap = JSON.parse(JSON.stringify(EXTENSION_ASSETS_MAP));
-  delete newMap[OPTIONS_PAGE_PATH];
-  const PASS_ON = Object.fromEntries(
-    Object.entries({
-      LOCALE_KEYS,
-      INJECTED_MANIFEST,
-      USED_LOCALE,
-      EXTENSION_ICON,
-      CURRENT_LOCATION,
-      OPTIONS_PAGE_PATH,
-      CAN_USE_BLOB_CSP,
-      ALL_PERMISSIONS,
-      ORIGIN_PERMISSIONS,
-      EXTENSION_PERMISSIONS,
-      SCRIPT_NAME,
-      _base64ToBlob,
-      _getMimeTypeFromPath,
-      _isTextAsset,
-      _createAssetUrl,
-      _matchGlobPattern,
-      _isWebAccessibleResource,
-      _log,
-      _warn,
-      _error,
-    }).map((i) => {
-      let out = [...i];
-      if (typeof i[1] === "function") {
-        out[1] = i[1].toString();
-      } else {
-        out[1] = JSON.stringify(i[1]);
+    parsed.head.insertBefore(script, parsed.head.firstChild);
+    chrome.iframe.srcdoc = "<!doctype html>\n" + parsed.documentElement.outerHTML;
+    record.bridgeLoadHandler = () => {
+      if (
+        record.bridgeTransferred ||
+        TO_USERSCRIPT_OPEN_MODALS.get(config.type) !== record
+      ) {
+        return;
       }
-      return out;
-    })
-  );
-  _log(PASS_ON);
-  return `
-    ${Object.entries(PASS_ON)
-      .map(
-        (i) =>
-          `const ${i[0]} = ${i[1]};\nwindow[${JSON.stringify(i[0])}] = ${i[0]}`
-      )
-      .join("\n")}
+      const peerPort = record.bridgePeerPort;
+      if (!peerPort || !record.sourceWindow) return;
+      try {
+        record.sourceWindow.postMessage(
+          {
+            __toUserscriptBridgeInit: true,
+            handshakeToken: bridgeHandshakeToken,
+          },
+          "*",
+          [peerPort],
+        );
+        record.bridgeTransferred = true;
+        record.bridgePeerPort = null;
+      } catch (error) {
+        _error("Failed to initialize the embedded extension-page bridge:", error);
+      }
+    };
+    chrome.iframe.addEventListener("load", record.bridgeLoadHandler, {
+      once: true,
+    });
 
-        _log("Initialized polyfill", {${Object.keys(PASS_ON).join(", ")}})
-        ${polyfillString.replaceAll("{{EXTENSION_ASSETS_MAP}}", `JSON.parse(unescape(atob("${btoa(encodeURIComponent(JSON.stringify(EXTENSION_ASSETS_MAP)))}")))`)}
+    (document.documentElement || document.body).appendChild(host);
+    record.sourceWindow = chrome.iframe.contentWindow;
+    if (!record.sourceWindow) {
+      throw new Error("Could not create the sandboxed extension page");
+    }
 
-        // Initialize the polyfill context for options page
-        const polyfillCtx = buildPolyfill({ isOtherPage: true });
-        const APPLY_TO = [window, self, globalThis];
-        for (const obj of APPLY_TO) {
-            obj.chrome = polyfillCtx.chrome;
-            obj.browser = polyfillCtx.browser;
-            obj.INJECTED_MANIFEST = ${JSON.stringify(INJECTED_MANIFEST)};
-        }
-    `;
+    record.readyTimer = setTimeout(() => {
+      if (record.ready || !TO_USERSCRIPT_OPEN_MODALS.has(config.type)) return;
+      record.status.hidden = false;
+      record.status.textContent =
+        "This extension page was blocked or could not start. The current site's Content Security Policy may prevent embedded extension pages.";
+      record.host.setAttribute("data-to-userscript-ui-state", "blocked");
+    }, 1000);
+  } catch (error) {
+    _unregisterModalBridge(record);
+    TO_USERSCRIPT_OPEN_MODALS.delete(config.type);
+    host.remove();
+    throw error;
+  }
+
+  queueMicrotask(() => chrome.closeButton.focus());
 }
+function generateCompletePolyfillForIframe(channelToken, bridgeHandshakeToken) {
+  const polyfillString = {{UNIFIED_POLYFILL_FOR_IFRAME}};
 
+  const serializeForInlineScript = (value) =>
+    JSON.stringify(value)
+      .replace(/</g, "\\u003c")
+      .replace(/\u2028/g, "\\u2028")
+      .replace(/\u2029/g, "\\u2029");
+
+  const values = {
+    LOCALE_KEYS,
+    INJECTED_MANIFEST,
+    USED_LOCALE,
+    EXTENSION_ICON,
+    CURRENT_LOCATION,
+    OPTIONS_PAGE_PATH,
+    POPUP_PAGE_PATH,
+    CAN_USE_BLOB_CSP: false,
+    ALL_PERMISSIONS,
+    ORIGIN_PERMISSIONS,
+    EXTENSION_PERMISSIONS,
+    SCRIPT_NAME,
+    _base64ToBlob,
+    _getMimeTypeFromPath,
+    _isTextAsset,
+    _createAssetUrl,
+    _matchGlobPattern,
+    _isWebAccessibleResource,
+    _log,
+    _warn,
+    _error,
+  };
+
+  const declarations = Object.entries(values)
+    .map(([name, value]) => {
+      const source =
+        typeof value === "function"
+          ? value.toString()
+          : serializeForInlineScript(value);
+      return "const " + name + " = " + source + ";";
+    })
+    .join("\n");
+
+  const assetsSource = serializeForInlineScript(EXTENSION_ASSETS_MAP);
+  const completePolyfill = polyfillString.replaceAll(
+    "{{EXTENSION_ASSETS_MAP}}",
+    () => assetsSource,
+  );
+
+  return [
+    "const TO_USERSCRIPT_CHANNEL_TOKEN = " +
+      serializeForInlineScript(channelToken) +
+      ";",
+    "const TO_USERSCRIPT_BRIDGE_HANDSHAKE_TOKEN = " +
+      serializeForInlineScript(bridgeHandshakeToken) +
+      ";",
+    declarations,
+    completePolyfill,
+    "const polyfillCtx = buildPolyfill({ isOtherPage: true });",
+    "window.chrome = polyfillCtx.chrome;",
+    "window.browser = polyfillCtx.browser;",
+    "window.fetch = polyfillCtx.globalThis.fetch;",
+    "_getToUserscriptIframeBridge().postMessage({ __toUserscriptUi: true, channelToken: TO_USERSCRIPT_CHANNEL_TOKEN, action: 'ready' });",
+  ].join("\n");
+}
 async function main() {
   _log(`Initializing...`, performance.now());
 
   if (typeof _initStorage === "function") {
     try {
-      _initStorage()
-        .then(() => {
-          _log(`Storage initialized.`);
-        })
-        .catch((e) => {
-          _error("Error during storage initialization:", e);
-        });
+      await _initStorage();
+      _log(`Storage initialized.`);
     } catch (e) {
       _error("Error during storage initialization:", e);
     }
@@ -566,53 +677,40 @@ async function main() {
   _log(`Starting content scripts...`);
 
   const currentUrl = window.location.href;
-  let shouldRunAnyScript = false;
   _log(`Checking URL: ${currentUrl}`);
 
-  if (
-    CONTENT_SCRIPT_CONFIGS_FOR_MATCHING &&
-    CONTENT_SCRIPT_CONFIGS_FOR_MATCHING.length > 0
-  ) {
-    for (const config of CONTENT_SCRIPT_CONFIGS_FOR_MATCHING) {
-      if (
-        config.matches &&
-        config.matches.some((pattern) => {
-          try {
-            const regex = convertMatchPatternToRegExp(pattern);
-            if (regex.test(currentUrl)) {
-              return true;
-            }
-            return false;
-          } catch (e) {
-            _error(`Error testing match pattern "${pattern}":`, e);
-            return false;
-          }
-        })
-      ) {
-        shouldRunAnyScript = true;
-        _log(`URL match found via config:`, config);
-        break;
-      }
+  const isTopFrame = _isToUserscriptTopFrame();
+
+  const matchingRegistrations = selectContentScriptRegistrations(
+    currentUrl,
+    isTopFrame,
+  );
+
+  if (isTopFrame && typeof START_BACKGROUND_SCRIPT === "function") {
+    try {
+      await START_BACKGROUND_SCRIPT();
+    } catch (error) {
+      _error("Pseudo-background startup failed:", error);
     }
-  } else {
-    _log(`No content script configurations found in manifest data.`);
   }
 
-  if (shouldRunAnyScript) {
+  if (matchingRegistrations.length > 0) {
     let polyfillContext;
     try {
       polyfillContext = buildPolyfill({ isBackground: false });
     } catch (e) {
       _error(`Failed to build polyfill:`, e);
-      return;
+      throw e;
     }
 
-    _log(`Polyfill built. Executing combined script logic...`);
-    // async function executeAllScripts({chrome, browser, global, window, globalThis, self, __globals}, extensionCssData) {
+    _log(
+      `Polyfill built. Executing ${matchingRegistrations.length} content-script registration(s)...`,
+    );
     await executeAllScripts.call(
       polyfillContext.globalThis,
       polyfillContext,
-      extensionCssData
+      extensionCssData,
+      matchingRegistrations,
     );
   } else {
     _log(
@@ -620,7 +718,7 @@ async function main() {
     );
   }
 
-  if (OPTIONS_PAGE_PATH) {
+  if (isTopFrame && OPTIONS_PAGE_PATH) {
     if (typeof _registerMenuCommand === "function") {
       try {
         _registerMenuCommand("Open Options", openOptionsPage);
@@ -631,7 +729,7 @@ async function main() {
     }
   }
 
-  if (POPUP_PAGE_PATH) {
+  if (isTopFrame && POPUP_PAGE_PATH) {
     if (typeof _registerMenuCommand === "function") {
       try {
         _registerMenuCommand("Open Popup", openPopupPage);
@@ -645,14 +743,14 @@ async function main() {
   _log(`Initialization sequence complete.`);
 }
 
-main()//.catch((e) => _error(`Error during script initialization:`, e));
-
-try {
-  const fnKey = "OPEN_OPTIONS_PAGE_" + String(SCRIPT_NAME).replace(/\s+/g, "_");
-  window[fnKey] = openOptionsPage;
-} catch (e) {}
-
-try {
-  const fnKey = "OPEN_POPUP_PAGE_" + String(SCRIPT_NAME).replace(/\s+/g, "_");
-  window[fnKey] = openPopupPage;
-} catch (e) {}
+main().then(
+  () => {
+    clearTimeout(TO_USERSCRIPT_STARTUP_WATCHDOG);
+    TO_USERSCRIPT_STARTUP_STATE.state = "complete";
+  },
+  (error) => {
+    clearTimeout(TO_USERSCRIPT_STARTUP_WATCHDOG);
+    TO_USERSCRIPT_STARTUP_STATE.state = "failed";
+    _error(`Error during script initialization:`, error);
+  },
+);

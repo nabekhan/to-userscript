@@ -1,9 +1,12 @@
 const fs = require("fs").promises;
 const path = require("path");
-require("isomorphic-fetch");
+const crypto = require("crypto");
 const chalk = require("chalk");
 const debug = require("debug")("to-userscript:downloader");
+const { publishFileAtomic } = require("../atomicWrite");
 const { getCrxUrl } = require("./downloadExt");
+
+const DEFAULT_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 
 async function getDownloadableUrl(sourceInfo) {
   debug("Getting downloadable URL for: %o", sourceInfo);
@@ -81,9 +84,18 @@ async function getFirefoxAddonUrl(webstoreUrl) {
 
 const ProgressBar = require("cli-progress");
 
-async function downloadFile(url, destinationPath) {
+async function downloadFile(url, destinationPath, options = {}) {
   debug("Downloading file from: %s", url);
   debug("Destination: %s", destinationPath);
+
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_DOWNLOAD_BYTES;
+  if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+    throw new TypeError("maxBytes must be a positive safe integer");
+  }
+  const force = options.force ?? false;
+  if (typeof force !== "boolean") {
+    throw new TypeError("force must be a boolean");
+  }
 
   // Ensure destination directory exists
   await fs.mkdir(path.dirname(destinationPath), { recursive: true });
@@ -111,6 +123,12 @@ async function downloadFile(url, destinationPath) {
   debug("Content-Length: %d bytes", contentLength);
   debug("Content-Type: %s", contentType);
 
+  if (contentLength > maxBytes) {
+    throw new Error(
+      `Download exceeds the ${maxBytes}-byte limit (${contentLength} bytes declared)`,
+    );
+  }
+
   let progressBar = null;
   if (contentLength > 0) {
     progressBar = new ProgressBar.SingleBar({
@@ -119,45 +137,59 @@ async function downloadFile(url, destinationPath) {
       barIncompleteChar: "░",
       hideCursor: true,
     });
-    progressBar.start(contentLength, 0);
   } else {
     console.log(chalk.yellow("Downloading... (size unknown)"));
   }
 
-  const fileStream = await fs.open(destinationPath, "w");
+  const temporaryPath = path.join(
+    path.dirname(destinationPath),
+    `.to-userscript-${path.basename(destinationPath)}-${crypto.randomUUID()}.tmp`,
+  );
+  const fileStream = await fs.open(temporaryPath, "wx", 0o600);
+  if (progressBar) progressBar.start(contentLength, 0);
   let downloadedBytes = 0;
 
   try {
-    for await (const chunk of response.body) {
-      await fileStream.write(chunk);
-      downloadedBytes += chunk.length;
+    try {
+      if (!response.body) {
+        throw new Error("Download response did not contain a body");
+      }
+      for await (const chunk of response.body) {
+        downloadedBytes += chunk.length;
+        if (downloadedBytes > maxBytes) {
+          throw new Error(
+            `Download exceeds the ${maxBytes}-byte limit while streaming`,
+          );
+        }
+        await fileStream.write(chunk);
 
-      if (contentLength > 0 && progressBar) {
-        progressBar.update(downloadedBytes);
+        if (contentLength > 0 && progressBar) {
+          progressBar.update(downloadedBytes);
+        }
+      }
+    } finally {
+      if (progressBar) progressBar.stop();
+      try {
+        await fileStream.sync();
+      } finally {
+        await fileStream.close();
       }
     }
 
-    if (progressBar) {
-      progressBar.stop();
-      console.log(chalk.green(`Downloaded ${downloadedBytes} bytes`));
-    } else {
-      console.log(chalk.green(`Downloaded ${downloadedBytes} bytes`));
-    }
+    if (downloadedBytes === 0) throw new Error("Downloaded file is empty");
+    await publishFileAtomic(temporaryPath, destinationPath, { force });
+
+    console.log(chalk.green(`Downloaded ${downloadedBytes} bytes`));
     debug(
       "Download completed: %d bytes written to %s",
       downloadedBytes,
       destinationPath,
     );
   } finally {
-    await fileStream.close();
+    await fs.unlink(temporaryPath).catch(() => {});
   }
 
-  // Verify the downloaded file exists and has content
   const stats = await fs.stat(destinationPath);
-  if (stats.size === 0) {
-    throw new Error("Downloaded file is empty");
-  }
-
   debug("Download verification successful: %d bytes", stats.size);
   return destinationPath;
 }
@@ -232,6 +264,7 @@ async function downloadExtension(sourceInfo, downloadDir) {
 }
 
 module.exports = {
+  DEFAULT_MAX_DOWNLOAD_BYTES,
   downloadExtension,
   getDownloadableUrl,
   downloadFile,

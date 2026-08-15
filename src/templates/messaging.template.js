@@ -1,103 +1,315 @@
 // -- Messaging implementation
 
-function createEventBus(
-  scopeId,
-  type = "page", // "page" or "iframe"
-  { allowedOrigin = "*", children = [], parentWindow = null } = {}
-) {
-  if (!scopeId) throw new Error("createEventBus requires a scopeId");
+const TO_USERSCRIPT_EVENT_BUSES = new Map();
+let TO_USERSCRIPT_IFRAME_BRIDGE = null;
 
-  const handlers = {};
+function _getToUserscriptChannelToken() {
+  if (
+    typeof TO_USERSCRIPT_CHANNEL_TOKEN === "string" &&
+    TO_USERSCRIPT_CHANNEL_TOKEN.length >= 32
+  ) {
+    return TO_USERSCRIPT_CHANNEL_TOKEN;
+  }
+  throw new Error("A secure to-userscript channel token was not initialized");
+}
 
-  function handleIncoming(ev) {
-    if (allowedOrigin !== "*" && ev.origin !== allowedOrigin) return;
+// The sandboxed popup/options document has an opaque origin, so its only safe
+// privileged transport is a MessagePort transferred by the trusted parent
+// runtime. The host page can enumerate frames and can send messages that appear
+// to come from `window.parent`; possession of a per-modal handoff secret is
+// therefore required for the one-time port handoff. A separate per-run child
+// authentication token is then sent over the port, so a page that navigates the
+// iframe cannot turn an intercepted handoff into privileged access. Application
+// traffic stays on the transferred port.
+function _getToUserscriptIframeBridge() {
+  if (TO_USERSCRIPT_IFRAME_BRIDGE) return TO_USERSCRIPT_IFRAME_BRIDGE;
 
-    const msg = ev.data;
-    if (!msg || msg.__eventBus !== true || msg.scopeId !== scopeId) return;
+  const listeners = new Set();
+  const pendingMessages = [];
+  let port = null;
+  let closed = false;
 
-    const { event, payload } = msg;
+  const dispatch = (event) => {
+    const bridgeEvent = {
+      data: event.data,
+      origin: "null",
+      source: TO_USERSCRIPT_IFRAME_BRIDGE,
+    };
+    for (const listener of [...listeners]) {
+      try {
+        listener(bridgeEvent);
+      } catch (error) {
+        _error("Iframe bridge listener failed:", error);
+      }
+    }
+  };
 
-    // PAGE: if it's an INIT from an iframe, adopt it
-    if (type === "page" && event === "__INIT__") {
-      const win = ev.source;
-      if (win && !children.includes(win)) {
-        children.push(win);
+  const handlePortMessage = (event) => dispatch(event);
+  const handleInitialization = (event) => {
+    const message = event.data;
+    const receivedPort = event.ports?.[0];
+    const accepted =
+      !closed &&
+      !port &&
+      event.source === window.parent &&
+      message &&
+      message.__toUserscriptBridgeInit === true &&
+      typeof TO_USERSCRIPT_BRIDGE_HANDSHAKE_TOKEN === "string" &&
+      message.handshakeToken === TO_USERSCRIPT_BRIDGE_HANDSHAKE_TOKEN &&
+      receivedPort &&
+      typeof receivedPort.postMessage === "function";
+    if (!accepted) {
+      if (
+        message?.__toUserscriptBridgeInit === true &&
+        receivedPort &&
+        typeof receivedPort.close === "function"
+      ) {
+        receivedPort.close();
       }
       return;
     }
 
-    (handlers[event] || []).forEach((fn) =>
-      fn(payload, { origin: ev.origin, source: ev.source })
-    );
+    port = receivedPort;
+    window.removeEventListener("message", handleInitialization);
+    port.addEventListener("message", handlePortMessage);
+    port.start?.();
+    port.postMessage({
+      __toUserscriptBridgeReady: true,
+      channelToken: _getToUserscriptChannelToken(),
+    });
+
+    const queued = pendingMessages.splice(0);
+    for (const entry of queued) {
+      try {
+        port.postMessage(entry.message, entry.transfer);
+      } catch (error) {
+        _error("Failed to flush an iframe bridge message:", error);
+      }
+    }
+  };
+
+  window.addEventListener("message", handleInitialization);
+
+  TO_USERSCRIPT_IFRAME_BRIDGE = Object.freeze({
+    addEventListener(type, listener) {
+      if (type !== "message" || typeof listener !== "function") return;
+      listeners.add(listener);
+    },
+    removeEventListener(type, listener) {
+      if (type !== "message") return;
+      listeners.delete(listener);
+    },
+    postMessage(message, transfer = []) {
+      if (closed) throw new Error("The iframe bridge is closed");
+      if (port) {
+        port.postMessage(message, transfer);
+      } else {
+        pendingMessages.push({ message, transfer });
+      }
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      pendingMessages.length = 0;
+      listeners.clear();
+      window.removeEventListener("message", handleInitialization);
+      if (port) {
+        port.removeEventListener("message", handlePortMessage);
+        port.close();
+        port = null;
+      }
+    },
+  });
+  return TO_USERSCRIPT_IFRAME_BRIDGE;
+}
+
+function createEventBus(
+  scopeId,
+  type = "page",
+  { channelToken = _getToUserscriptChannelToken(), parentWindow = null } = {},
+) {
+  if (!scopeId) throw new Error("createEventBus requires a scopeId");
+  if (type !== "page" && type !== "iframe") {
+    throw new Error(`Unsupported event-bus type: ${type}`);
   }
 
-  window.addEventListener("message", handleIncoming);
+  const handlers = new Map();
+  const trustedChildren = new Set();
+  const trustedPorts = new Map();
+  const iframeBridge =
+    type === "iframe" ? _getToUserscriptIframeBridge() : null;
+  const expectedParent = iframeBridge || parentWindow || window.parent;
 
-  function emitTo(win, event, payload) {
-    const envelope = {
-      __eventBus: true,
+  function dispatch(event, payload, metadata) {
+    const listeners = handlers.get(event);
+    if (!listeners) return;
+    for (const listener of [...listeners]) {
+      try {
+        listener(payload, metadata);
+      } catch (error) {
+        _error("Event-bus listener failed:", error);
+      }
+    }
+  }
+
+  function isTrustedMessage(event, message) {
+    if (
+      !message ||
+      message.__toUserscriptEventBus !== true ||
+      message.scopeId !== scopeId ||
+      message.channelToken !== channelToken
+    ) {
+      return false;
+    }
+
+    if (type === "iframe") {
+      return event.source === expectedParent;
+    }
+    return trustedChildren.has(event.source);
+  }
+
+  function handleIncoming(event) {
+    const message = event.data;
+    if (!isTrustedMessage(event, message)) return;
+    dispatch(message.event, message.payload, {
+      origin: event.origin,
+      source: event.source,
+    });
+  }
+
+  if (type === "iframe") {
+    iframeBridge.addEventListener("message", handleIncoming);
+  } else {
+    window.addEventListener("message", handleIncoming);
+  }
+
+  function emitTo(targetWindow, event, payload) {
+    if (!targetWindow || typeof targetWindow.postMessage !== "function") return;
+    const message = {
+      __toUserscriptEventBus: true,
       scopeId,
+      channelToken,
       event,
       payload,
     };
-    win.postMessage(envelope, allowedOrigin);
+    if (targetWindow === iframeBridge || trustedPorts.has(targetWindow)) {
+      targetWindow.postMessage(message);
+    } else {
+      targetWindow.postMessage(message, "*");
+    }
   }
 
-  // IFRAME: announce to page on startup
-  if (type === "iframe") {
-    setTimeout(() => {
-      const pw = parentWindow || window.parent;
-      if (pw && pw.postMessage) {
-        emitTo(pw, "__INIT__", null);
+  function addTrustedPort(port) {
+    if (type !== "page") {
+      throw new Error("Only the page event bus can register child ports");
+    }
+    if (
+      !port ||
+      typeof port.postMessage !== "function" ||
+      typeof port.addEventListener !== "function"
+    ) {
+      throw new TypeError("A child MessagePort is required");
+    }
+    if (trustedPorts.has(port)) return;
+
+    const listener = (event) => {
+      const message = event.data;
+      if (
+        !message ||
+        message.__toUserscriptEventBus !== true ||
+        message.scopeId !== scopeId ||
+        message.channelToken !== channelToken
+      ) {
+        return;
       }
-    }, 0);
+      dispatch(message.event, message.payload, {
+        origin: "null",
+        source: port,
+      });
+    };
+    trustedPorts.set(port, listener);
+    port.addEventListener("message", listener);
+    port.start?.();
+  }
+
+  function removeTrustedPort(port) {
+    const listener = trustedPorts.get(port);
+    if (!listener) return;
+    port.removeEventListener("message", listener);
+    trustedPorts.delete(port);
   }
 
   return {
-    on(event, fn) {
-      handlers[event] = handlers[event] || [];
-      handlers[event].push(fn);
+    on(event, listener) {
+      const listeners = handlers.get(event) || new Set();
+      listeners.add(listener);
+      handlers.set(event, listeners);
     },
-    off(event, fn) {
-      if (!handlers[event]) return;
-      handlers[event] = handlers[event].filter((h) => h !== fn);
+    off(event, listener) {
+      const listeners = handlers.get(event);
+      if (!listeners) return;
+      listeners.delete(listener);
+      if (listeners.size === 0) handlers.delete(event);
     },
-    /**
-     * Emits an event.
-     * @param {string} event - The event name.
-     * @param {any} payload - The event payload.
-     * @param {object} [options] - Emission options.
-     * @param {Window} [options.to] - A specific window to target. If provided, message is ONLY sent to the target.
-     */
     emit(event, payload, { to } = {}) {
-      // If a specific target window is provided, send only to it and DO NOT dispatch locally.
-      // This prevents a port from receiving its own messages.
       if (to) {
-        if (to && typeof to.postMessage === "function") {
+        if (to === window) {
+          dispatch(event, payload, { origin: location.origin, source: window });
+        } else if (
+          (type === "page" &&
+            (trustedChildren.has(to) || trustedPorts.has(to))) ||
+          (type === "iframe" && to === expectedParent)
+        ) {
           emitTo(to, event, payload);
         }
-        return; // Exit after targeted send.
+        return;
       }
 
-      // For broadcast messages (no 'to' target), dispatch locally first.
-      (handlers[event] || []).forEach((fn) =>
-        fn(payload, { origin: location.origin, source: window })
-      );
-
-      // Then propagate the broadcast to other windows.
+      dispatch(event, payload, { origin: location.origin, source: window });
       if (type === "page") {
-        children.forEach((win) => emitTo(win, event, payload));
+        for (const child of [...trustedChildren]) emitTo(child, event, payload);
+        for (const port of trustedPorts.keys()) emitTo(port, event, payload);
       } else {
-        const pw = parentWindow || window.parent;
-        if (pw && pw.postMessage) {
-          emitTo(pw, event, payload);
-        }
+        emitTo(expectedParent, event, payload);
       }
+    },
+    addTrustedChild(childWindow) {
+      if (type !== "page") {
+        throw new Error("Only the page event bus can register child windows");
+      }
+      if (!childWindow || typeof childWindow.postMessage !== "function") {
+        throw new TypeError("A child WindowProxy is required");
+      }
+      trustedChildren.add(childWindow);
+    },
+    removeTrustedChild(childWindow) {
+      trustedChildren.delete(childWindow);
+    },
+    addTrustedPort,
+    removeTrustedPort,
+    acceptsSource(source) {
+      return type === "page"
+        ? trustedChildren.has(source) || trustedPorts.has(source)
+        : source === expectedParent;
+    },
+    destroy() {
+      if (type === "iframe") {
+        iframeBridge.removeEventListener("message", handleIncoming);
+      } else {
+        window.removeEventListener("message", handleIncoming);
+      }
+      handlers.clear();
+      trustedChildren.clear();
+      for (const port of [...trustedPorts.keys()]) removeTrustedPort(port);
     },
   };
 }
-
-function createRuntime(type = "background", bus) {
+function createRuntime(
+  type = "background",
+  bus,
+  { extensionId = "converted-extension", tabId = 1, url = "" } = {},
+) {
+  const runtimeContextId = `${type}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
   let nextId = 1;
   const pending = {};
   const msgListeners = [];
@@ -106,100 +318,151 @@ function createRuntime(type = "background", bus) {
   const ports = {};
   const onConnectListeners = [];
 
+  function looksLikeOptions(value) {
+    if (value === null) return true;
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return false;
+    }
+    return Object.keys(value).every((key) => key === "includeTlsChannelId");
+  }
+
   function parseArgs(args) {
     let target, message, options, callback;
     const arr = [...args];
-    if (arr.length === 0) {
-      throw new Error("sendMessage requires at least one argument");
-    }
-    if (arr.length === 1) {
-      return { message: arr[0] };
-    }
-    // last object could be options
-    if (
-      arr.length &&
-      typeof arr[arr.length - 1] === "object" &&
-      !Array.isArray(arr[arr.length - 1])
-    ) {
-      options = arr.pop();
-    }
-    // last function is callback
     if (arr.length && typeof arr[arr.length - 1] === "function") {
       callback = arr.pop();
     }
-    if (
-      arr.length === 2 &&
-      (typeof arr[0] === "string" || typeof arr[0] === "number")
-    ) {
-      [target, message] = arr;
-    } else {
+    if (arr.length === 0 || arr.length > 3) {
+      throw new TypeError("runtime.sendMessage received invalid arguments");
+    }
+
+    if (arr.length === 1) {
       [message] = arr;
+    } else if (arr.length === 2) {
+      if (typeof arr[0] === "string" && !looksLikeOptions(arr[1])) {
+        [target, message] = arr;
+      } else {
+        [message, options] = arr;
+      }
+    } else {
+      [target, message, options] = arr;
+    }
+
+    if (target !== undefined && typeof target !== "string") {
+      throw new TypeError("runtime.sendMessage extension ID must be a string");
+    }
+    if (options !== undefined && !looksLikeOptions(options)) {
+      throw new TypeError("runtime.sendMessage options are invalid");
     }
     return { target, message, options, callback };
   }
 
   if (type === "background") {
-    bus.on("__REQUEST__", ({ id, message }, { source }) => {
+    bus.on("__REQUEST__", ({ id, message, senderContextId }, { source }) => {
       let responded = false,
         isAsync = false;
-      function sendResponse(resp) {
+      function sendResponse(resp, error) {
         if (responded) return;
         responded = true;
         // Target the response directly back to the window that sent the request.
-        bus.emit("__RESPONSE__", { id, response: resp }, { to: source });
+        bus.emit(
+          "__RESPONSE__",
+          {
+            id,
+            response: resp,
+            error,
+            recipientContextId: senderContextId,
+          },
+          { to: source },
+        );
       }
-      const results = msgListeners
-        .map((fn) => {
-          try {
-            // msg, sender, sendResponse
-            const ret = fn(message, { id, tab: { id: source } }, sendResponse);
-            if (ret === true || (ret && typeof ret.then === "function")) {
-              isAsync = true;
-              return ret;
-            }
-            return ret;
-          } catch (e) {
-            _error(e);
-          }
-        })
-        .filter((r) => r !== undefined);
 
-      const promises = results.filter((r) => r && typeof r.then === "function");
-      if (!isAsync && promises.length === 0) {
-        const out = results.length === 1 ? results[0] : results;
-        sendResponse(out);
-      } else if (promises.length) {
-        Promise.all(promises).then((vals) => {
-          if (!responded) {
-            const out = vals.length === 1 ? vals[0] : vals;
-            sendResponse(out);
+      const sender = {
+        id: extensionId,
+        url,
+        tab: { id: tabId, url },
+      };
+      for (const listener of [...msgListeners]) {
+        try {
+          const result = listener(message, sender, sendResponse);
+          if (result === true) {
+            isAsync = true;
+          } else if (result && typeof result.then === "function") {
+            isAsync = true;
+            Promise.resolve(result).then(
+              (value) => sendResponse(value),
+              (error) =>
+                sendResponse(undefined, {
+                  name: error?.name || "Error",
+                  message: error?.message || String(error),
+                }),
+            );
+          } else if (result !== undefined) {
+            sendResponse(result);
           }
-        });
+        } catch (error) {
+          sendResponse(undefined, {
+            name: error?.name || "Error",
+            message: error?.message || String(error),
+          });
+        }
+        if (responded) break;
       }
+
+      if (!responded && !isAsync) sendResponse(undefined);
     });
   }
 
-  if (type !== "background") {
-    bus.on("__RESPONSE__", ({ id, response }) => {
-      const entry = pending[id];
-      if (!entry) return;
-      entry.resolve(response);
-      if (entry.callback) entry.callback(response);
-      delete pending[id];
-    });
-  }
+  bus.on("__RESPONSE__", ({ id, response, error, recipientContextId }) => {
+    if (recipientContextId !== runtimeContextId) return;
+    const entry = pending[id];
+    if (!entry) return;
+    clearTimeout(entry.timeout);
+    delete pending[id];
+    if (error) {
+      const responseError = new Error(
+        error.message || "Runtime message failed",
+      );
+      responseError.name = error.name || "Error";
+      entry.reject(responseError);
+      return;
+    }
+    entry.resolve(response);
+  });
 
   function sendMessage(...args) {
-    // Background should be able to send message to itself
-    // if (type === "background") {
-    //   throw new Error("Background cannot sendMessage to itself");
-    // }
+    if (type === "background") {
+      throw new Error(
+        "Background-originated runtime.sendMessage is unsupported in the page-scoped runtime",
+      );
+    }
     const { target, message, callback } = parseArgs(args);
+    if (target !== undefined && target !== extensionId) {
+      throw new Error(`External extension messaging is unsupported: ${target}`);
+    }
     const id = nextId++;
-    const promise = new Promise((resolve) => {
-      pending[id] = { resolve, callback };
-      bus.emit("__REQUEST__", { id, message });
+    const promise = new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        delete pending[id];
+        reject(new Error("runtime.sendMessage timed out"));
+      }, 15000);
+      pending[id] = { resolve, reject, timeout };
+      bus.emit("__REQUEST__", {
+        id,
+        message,
+        target,
+        senderContextId: runtimeContextId,
+      });
     });
+    if (callback) {
+      promise.then(
+        (response) => callback(response),
+        (error) => {
+          _error("runtime.sendMessage failed:", error);
+          callback(undefined);
+        },
+      );
+    }
     return promise;
   }
 
@@ -263,7 +526,7 @@ function createRuntime(type = "background", bus) {
       bus.emit(
         "__PORT_MESSAGE__",
         { portId, msg, senderInstanceId: instanceId },
-        { to: remoteWindow }
+        { to: remoteWindow },
       );
     }
 
@@ -279,7 +542,7 @@ function createRuntime(type = "background", bus) {
       // envelope: { msg, senderInstanceId }
       if (envelope.senderInstanceId === instanceId) return; // Don't dispatch to self
       onMessageHandlers.forEach((fn) =>
-        fn(envelope.msg, { id: portId, tab: { id: source } })
+        fn(envelope.msg, { id: extensionId, tab: { id: tabId, url } }),
       );
     }
 
@@ -307,7 +570,9 @@ function createRuntime(type = "background", bus) {
     return {
       name,
       sender: {
-        id: portId,
+        id: extensionId,
+        url,
+        tab: { id: tabId, url },
       },
       onMessage: {
         addListener(fn) {
@@ -316,6 +581,9 @@ function createRuntime(type = "background", bus) {
         removeListener(fn) {
           onMessageHandlers = onMessageHandlers.filter((x) => x !== fn);
         },
+        hasListener(fn) {
+          return onMessageHandlers.includes(fn);
+        },
       },
       onDisconnect: {
         addListener(fn) {
@@ -323,6 +591,9 @@ function createRuntime(type = "background", bus) {
         },
         removeListener(fn) {
           onDisconnectHandlers = onDisconnectHandlers.filter((x) => x !== fn);
+        },
+        hasListener(fn) {
+          return onDisconnectHandlers.includes(fn);
         },
       },
       postMessage,
@@ -334,12 +605,21 @@ function createRuntime(type = "background", bus) {
     };
   }
 
-  function connect(connectInfo = {}) {
+  function connect(extensionIdOrInfo = {}, suppliedConnectInfo) {
+    const target =
+      typeof extensionIdOrInfo === "string" ? extensionIdOrInfo : undefined;
+    const connectInfo = target ? suppliedConnectInfo || {} : extensionIdOrInfo;
+    if (target !== undefined && target !== extensionId) {
+      throw new Error(`External extension messaging is unsupported: ${target}`);
+    }
+    if (!connectInfo || typeof connectInfo !== "object") {
+      throw new TypeError("runtime.connect options must be an object");
+    }
     if (type === "background") {
       throw new Error("Background must use onConnect, not connect()");
     }
     const name = connectInfo.name || "";
-    const portId = nextPortId++;
+    const portId = `${runtimeContextId}:${nextPortId++}`;
     // create the client side port
     // remoteWindow is initially null; it will be set by _finalize upon ACK.
     const clientPort = makePort("client", portId, name, null);
@@ -368,6 +648,9 @@ function createRuntime(type = "background", bus) {
         const i = msgListeners.indexOf(fn);
         if (i >= 0) msgListeners.splice(i, 1);
       },
+      hasListener(fn) {
+        return msgListeners.includes(fn);
+      },
     },
 
     // port API:
@@ -379,6 +662,9 @@ function createRuntime(type = "background", bus) {
       removeListener(fn) {
         const i = onConnectListeners.indexOf(fn);
         if (i >= 0) onConnectListeners.splice(i, 1);
+      },
+      hasListener(fn) {
+        return onConnectListeners.includes(fn);
       },
     },
   };

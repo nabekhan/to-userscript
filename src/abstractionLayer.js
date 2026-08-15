@@ -1,4 +1,5 @@
 const templateManager = require("./templateManager");
+const { deriveRequiredGmGrants } = require("./managerProfiles");
 
 /**
  * Retrieves the abstraction layer code string for the specified target.
@@ -19,18 +20,14 @@ async function getAbstractionLayerCode(target = "userscript") {
   return template;
 }
 
-// This list MUST match the GM_* functions actually used in the userscript template
-function getRequiredGmGrants(target = "userscript") {
+function getRequiredGmGrants(
+  target = "userscript",
+  managerProfile = "quoid",
+  manifest = {},
+  sources = {},
+) {
   if (target === "userscript") {
-    return [
-      "GM_setValue",
-      "GM_getValue",
-      "GM_listValues", // Used by _storageGet(null), _storageClear
-      "GM_deleteValue", // Used by _storageRemove, _storageClear
-      "GM_xmlhttpRequest", // Used by _fetch
-      "GM_registerMenuCommand", // Used by _registerMenuCommand
-      "GM_openInTab", // Used by _openTab
-    ].filter(Boolean);
+    return deriveRequiredGmGrants(manifest, sources, managerProfile);
   }
 
   if (target === "postmessage" || target === "handle_postmessage") {

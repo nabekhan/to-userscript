@@ -1,0 +1,4 @@
+html {
+  --basic-conversion-fixture: ready;
+  background-image: url("fixture.svg");
+}

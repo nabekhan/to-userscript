@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Behavioral fixture options</title>
+  </head>
+  <body>
+    <p id="status">Options loaded</p>
+    <script>
+      (async () => {
+        try {
+          await chrome.storage.local.set({ bridgeProbe: "real-storage" });
+          const stored = await chrome.storage.local.get("bridgeProbe");
+          const probeUrl = new URL(
+            "/bridge-probe?secret=real-fetch-argument",
+            CURRENT_LOCATION,
+          );
+          const response = await fetch(probeUrl.href, {
+            headers: { "x-bridge-secret": "real-fetch-header" },
+          });
+          window.parent.postMessage(
+            {
+              __fixtureOptionsLoaded: true,
+              hasChromeRuntime:
+                typeof chrome?.runtime?.getManifest === "function",
+              manifestName: chrome?.runtime?.getManifest?.().name,
+              storageValue: stored.bridgeProbe,
+              fetchValue: await response.text(),
+            },
+            "*",
+          );
+        } catch (error) {
+          window.parent.postMessage(
+            {
+              __fixtureOptionsLoaded: true,
+              error: `${error?.name || "Error"}: ${error?.message || error}`,
+            },
+            "*",
+          );
+        }
+      })();
+    </script>
+  </body>
+</html>

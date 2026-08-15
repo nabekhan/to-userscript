@@ -1,272 +1,162 @@
+# Extension to Userscript
 
+A safety-focused fork of
+[`Explosion-Scratch/to-userscript`](https://github.com/Explosion-Scratch/to-userscript)
+that converts a WebExtension into a single userscript for
+[`quoid/Userscripts`](https://github.com/quoid/userscripts) on Safari.
 
+Conversion is best-effort, not a claim that every browser extension can become
+a userscript. The converter statically reports supported, partial, and
+unsupported capabilities instead of silently treating browser-only APIs as if
+they worked.
 
-# to-userscript
+## Local browser app
 
-<details>
-  <summary>
-    Demo
-  </summary>
-
-##### 2x Speed (conversion takes 4s total normal speed, incl. downloading)
-
-https://github.com/user-attachments/assets/e0adebcb-843d-4b04-830b-0b6ef5344652
-
-
-##### Demo but normal speed
-
-  https://github.com/user-attachments/assets/874dc6fd-ad6c-4e07-9d27-da1184f3036d
-
-
-</details>
-
-A powerful CLI for converting browser extensions into standalone userscripts.
-
-## Examples:
-
-| Extension                                                                                                                          | View output code                                                                                                | Install                                                                                                                      |
-| ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| [Material Design File Icons](https://chromewebstore.google.com/detail/material-icons-for-github/bggfcpfjbdkhfhfmkjpbhnkhnpjjeomc/) | [View](https://github.com/Explosion-Scratch/to-userscript/blob/main/examples/material-design-fileicons.user.js) | [Install](https://raw.githubusercontent.com/Explosion-Scratch/to-userscript/main/examples/material-design-fileicons.user.js) |
-| [JSON Formatter](https://chromewebstore.google.com/detail/json-formatter/bcjindcccaagfpapjjmafapmmgkkhgoa)                         | [View](https://github.com/Explosion-Scratch/to-userscript/blob/main/examples/json-formatter.user.js)            | [Install](https://raw.githubusercontent.com/Explosion-Scratch/to-userscript/main/examples/json-formatter.user.js)            |
-| [Modern for Wikipedia](https://chromewebstore.google.com/detail/modern-for-wikipedia/emdkdnnopdnajipoapepbeeiemahbjcn?hl=en)       | [View](https://github.com/Explosion-Scratch/to-userscript/blob/main/examples/modern-wikipedia.user.js)          | [Install](https://raw.githubusercontent.com/Explosion-Scratch/to-userscript/main/examples/modern-wikipedia.user.js)          |
-| [Return Dislikes](https://chromewebstore.google.com/detail/return-youtube-dislike/gebbhagfogifgggkldgodflihgfeippi)                | [View](https://github.com/Explosion-Scratch/to-userscript/blob/main/examples/return-dislikes.user.js)           | [Install](https://raw.githubusercontent.com/Explosion-Scratch/to-userscript/main/examples/return-dislikes.user.js)           |
-| [Web Search Navigator](https://chromewebstore.google.com/detail/web-search-navigator/cohamjploocgoejdfanacfgkhjkhdkek?hl=en)       | [View](https://github.com/Explosion-Scratch/to-userscript/blob/main/examples/web-search-navigator.user.js)      | [Install](https://raw.githubusercontent.com/Explosion-Scratch/to-userscript/main/examples/web-search-navigator.user.js)      |
-| [uBlacklist](https://chromewebstore.google.com/detail/ublacklist/pncfbmialoiaghdehhbnbhkkgmjanfhe)                                 | [View](https://github.com/Explosion-Scratch/to-userscript/blob/main/examples/ublacklist.user.js)                | [Install](https://raw.githubusercontent.com/Explosion-Scratch/to-userscript/main/examples/ublacklist.user.js)                |
-| [Iridium](https://chromewebstore.google.com/detail/iridium-for-youtube/gbjmgndncjkjfcnpfhgidhbgokofegbl?hl=en-US)                  | [View](https://github.com/Explosion-Scratch/to-userscript/blob/main/examples/iridium.user.js)                   | [Install](https://raw.githubusercontent.com/Explosion-Scratch/to-userscript/main/examples/iridium.user.js)                   |
-| [Modern for Hackernews](https://chromewebstore.google.com/detail/modern-for-hacker-news/dabkegjlekdcmefifaolmdhnhdcplklo/)         | [View](https://github.com/Explosion-Scratch/to-userscript/blob/main/examples/modern-hackernews.user.js)         | [Install](https://raw.githubusercontent.com/Explosion-Scratch/to-userscript/main/examples/modern-hackernews.user.js)         |
-
-## What is this?
-
-`to-userscript` converts browser extensions into portable userscripts. It takes an extension from the Chrome or Firefox store, a local directory, or a zip/xpi, and creates a single `.user.js` file that can be run in any userscript manager. This allows you to use, or modify extensions on browsers or platforms that might not natively support them.
-
-## Features
-
-- Convert from Chrome Web Store, Firefox Add-ons site, direct URLs, local directories, or archive files (`.crx`, `.xpi`, `.zip`).
-- Replaces WebExtension APIs (`chrome.storage`, `chrome.runtime`, `chrome.tabs`, etc.) with userscript-compatible equivalents (`GM_*` functions, IndexedDB, and custom event buses).
-- Asset inlining: Embeds CSS, images, fonts, and other resources into the userscript (replacing runtime.getURL and options/popup pages).
-- Renders extension popup and options pages within an embedded modal (after inlining all asset links), preserving most UI functionality.
-- Emulates the background script environment, allowing persistent logic to run as intended and two way messaging.
-- Respects `_locales` directories and uses the specified or default locale for manifest, text, etc.
-- Optional minification (`terser`) and code formatting (`prettier`) for the final output.
-
-## Installation
-
-`to-userscript` requires Node.js v16 or higher.
-
-You can install it globally using your preferred package manager:
+The static web interface accepts ZIP, XPI, CRX2, CRX3, and unpacked-folder input.
+Archive reading, analysis, and conversion run in a dedicated browser worker;
+extension files are never uploaded. It exports both the `.user.js` artifact and
+a deterministic compatibility report.
 
 ```bash
-# npm
-npm install -g to-userscript
+npm install
+npm run web:dev
 ```
+
+Build or test the production site with:
 
 ```bash
-# pnpm
-pnpm add -g to-userscript
+npm run web:build
+npm run test:web:e2e
 ```
+
+The static build is written to `dist/web`. See
+[`docs/browser-ui.md`](docs/browser-ui.md) for archive limits and deployment
+details.
+
+## CLI
+
+Node.js 20.19 or newer is required.
 
 ```bash
-# bun
-bun install -g to-userscript
+npm install
+node src/cli/index.js convert ./unpacked-extension \
+  --output ./converted.user.js \
+  --compatibility-report ./converted.compatibility.json
 ```
 
-Alternatively, you can run it directly without a global installation using `npx`, `pnpm dlx`, or `bunx`.
+Accepted sources are an unpacked directory, `.zip`, `.xpi`, `.crx`, direct
+archive URL, Chrome Web Store page, or Firefox Add-ons page. Useful options:
 
-## Polyfill status:
+- `--fail-on-blocked` refuses to write a userscript when required capabilities
+  are unsupported.
+- `--locale en` selects a packaged extension locale.
+- `--minify` or `--beautify` post-processes the output.
+- `--force` permits replacing the exact requested output file.
+- `--keep-temp` retains temporary CLI input for debugging.
 
-### Supported APIs
+The pre-existing `vanilla` CLI target remains available for upstream
+compatibility, but it is not the Safari/Quoid target covered by the browser app
+or manager-native acceptance tests.
 
-- [x] `chrome.storage`
-  - [x] `local` (backed by `GM_*` storage or IndexedDB)
-  - [x] `sync` (maps to local storage)
-  - [x] `managed` (shimmed; read-only and empty)
-  - [x] `onChanged`
-- [x] `chrome.runtime`
-  - [x] `sendMessage`/`onMessage` (in-page/iframe communication only)
-  - [x] `getURL` (for bundled assets only)
-  - [x] `getManifest`
-  - [x] `openOptionsPage`: Opens options popup
-- [x] `chrome.tabs`
-  - [x] `create` (maps to `GM_openInTab` or `window.open`)
-  - [x] `query` (shimmed; returns current tab only)
-  - [x] `sendMessage` (shimmed; redirects to `runtime.sendMessage`)
-- [x] `chrome.i18n`
-  - [x] `getMessage`
-  - [x] `getUILanguage`
-- [x] `chrome.contextMenus` (emulated via `GM_registerMenuCommand`; limited functionality)
-- [x] `chrome.permissions`
-  - [x] `request`/`contains`/`getAll` (shimmed)
-- [x] `chrome.notifications` (maps to native Web Notifications API)
-- [x] `chrome.cookies`
-  - [x] `get`
-  - [x] `getAll`
-  - [x] `set`
-  - [x] `remove`
-  - [x] `getAllCookieStores`
-  - [x] `getPartitionKey`
+## What is implemented
 
-### Planned APIs
+- Independent `content_scripts` registrations with match/exclude patterns,
+  include/exclude globs, frames, file order, and `run_at` scheduling.
+- Async Quoid GM storage and privileged XHR adapters.
+- Page-lifetime runtime messaging and a pseudo-background context, both
+  explicitly reported as narrower than a real extension.
+- Packaged assets, localized strings, content CSS, and sandboxed popup/options
+  pages bundled into one artifact.
+- Authenticated, source-gated iframe bridges and closed-shadow in-page UI.
+- ZIP/CRX traversal, symlink, truncation, count, per-entry, total-size, and
+  compression-ratio defenses.
+- Deterministic Quoid capability analysis with evidence locations.
 
-- [ ] `chrome.browserAction`
-- [ ] `chrome.tabs.insertCSS`
-- [ ] `chrome.tabs.reload`
-- [ ] `chrome.tabs.onActivated`
-- [ ] `chrome.scripting.insertCSS`
-- [ ] `chrome.scripting.executeScript`
-- [ ] `chrome.identity`:
-  - [ ] `getAuthToken`
-  - [ ] `getProfileUserInfo`
-  - [ ] `clearAllCachedAuthTokens`
-- [ ] `chrome.runtime.onMessageExternal`: Shim
-- [ ] `chrome.runtime.sendMessageExternal`: Shim
-- [ ] `chrome.webNavigation`
-- [ ] (partial) `chrome.permissions`:
-  - Get listeners working
-  - Removing permission for an origin should persist this change and not match the script on it
-- [ ] (mostly implemented) `chrome.storage`: Proper listeners
-- [ ] `chrome.action`
-  - `onClicked.addListener`: Add menu item for click
-- [ ] Keyboard shortcuts (from manifest)
-- [ ] `background.page` support
+Unsupported APIs fail explicitly. The generated report is the source of truth;
+do not infer support from the presence of a `chrome.*` property.
 
-## General tasks
+## Important Safari limitations
 
-- [ ] Make `vanilla` target better and more capable
-- [ ] API bindings: `import makeUserscript from 'to-userscript';`
-  - [ ] Vite plugin
-  - [ ] Take dir and output
-- [ ] Create reusable listener logic for supporting callbacks/promises
+Tests on this Mac with Safari and Userscripts 4.8.6 confirm:
 
-## Usage & Commands
+- Quoid `document-start` is best-effort and can execute after page code and
+  after the document has completed loading.
+- Top-frame manifest CSS is inserted with `GM.addStyle`, including on a page
+  with strict `style-src 'none'`. Subframes use a document-local `<style>`
+  fallback because Quoid 4.8 can otherwise acknowledge `GM.addStyle` while
+  applying it to the top document; that subframe fallback remains subject to
+  the subframe page's style CSP.
+- Converted JavaScript can still run in Quoid's content world on a strict-CSP
+  page.
+- Sandboxed popup/options pages work normally, but inherited strict
+  `script-src 'none'` can block their inline bootstrap. The generated modal
+  reports that blocked state instead of appearing silently functional.
+- Background pages and service workers cannot remain alive independently of a
+  matching browser page.
+- Browser-wide tabs, windows, history, identity, scripting, native messaging,
+  request interception, and similar extension privileges have no equivalent.
 
-### `convert`
+Playwright WebKit is useful engine coverage but is not Safari and does not load
+the real Userscripts extension. The separate Safari harness records
+manager-native observations.
 
-Converts an extension into a userscript. This is the primary command.
-
-**Syntax:** `to-userscript convert <source> [options]`
-
-**`<source>` Types:**
-
-- **URL:** A Chrome Web Store or Firefox Add-ons URL.
-- **Direct URL:** A direct link to a `.crx`, `.xpi`, or `.zip` file.
-- **Local Directory:** A path to an unpacked extension directory.
-- **Local Archive:** A path to a local `.crx`, `.xpi`, or `.zip` file.
-
-| Option            | Alias | Description                                                                             |
-| :---------------- | :---- | :-------------------------------------------------------------------------------------- |
-| `--output`        | `-o`  | Specify the output `.user.js` file path.                                                |
-| `--target`        | `-t`  | Set build target. `userscript` (default) includes metadata, `vanilla` outputs plain JS. |
-| `--minify`        |       | Minify the JavaScript output using `terser`.                                            |
-| `--beautify`      |       | Beautify the JavaScript output using `prettier`.                                        |
-| `--locale`        | `-l`  | Preferred locale for name/description (e.g., `en`, `fr`, `de`).                         |
-| `--ignore-assets` |       | Asset extensions to ignore during inlining (e.g., `mp4,webm,ttf`).                      |
-| `--force`         | `-f`  | Overwrite the output file if it exists.                                                 |
-| `--keep-temp`     |       | Keep temporary files for debugging purposes.                                            |
-
-#### Examples
-
-**1. Convert from the Chrome Web Store with minification:**
+## Tests
 
 ```bash
-to-userscript convert "https://chromewebstore.google.com/detail/modern-for-wikipedia/emdkdnnopdnajipoapepbeeiemahbjcn?hl=en" -o modern-wikipedia.user.js --minify
+npm test
+npm run test:e2e
+npm run test:web:e2e
+npm run web:build
 ```
 
-**2. Convert a local directory with French localization:**
+The Playwright suites are local to this Mac and cover Chromium, Firefox, and
+WebKit. The real Safari harness is intentionally separate:
 
 ```bash
-to-userscript convert ./my-unpacked-extension/ -o my-script.user.js --locale fr
+node tests/safari/smoke.mjs --check
+node tests/safari/smoke.mjs --smoke
 ```
 
-**3. Convert a downloaded XPI to vanilla JS (using `pnpm dlx`):**
+Read [`tests/safari/README.md`](tests/safari/README.md) before the smoke run; it
+installs one uniquely named fixture into the configured Userscripts directory
+and removes only that validated fixture.
+
+The opt-in pinned six-entry corpus covers a simple MV3 fixture, Web Search
+Navigator 0.5.2, and official releases of RES 5.24.10, uBlock Origin 1.73.0,
+Dark Reader 4.9.129, and JSON Formatter 2.2.0:
 
 ```bash
-pnpm dlx to-userscript convert ./my-addon.xpi --target vanilla -o my-addon.js
+node tests/corpus/run-corpus.js
+node tests/corpus/run-corpus.js --offline
 ```
 
-### `download`
+All six currently convert and pass a generated-code syntax check. The simple
+fixture is rated degraded; the five real extensions are rated blocked. These
+are conversion and static-analysis results, not browser-runtime proof.
 
-**Syntax:** `to-userscript download <source>`
+Opt-in runtime slices use the unchanged generated artifacts in local
+Playwright Chromium, Firefox, and WebKit. Web Search Navigator and JSON
+Formatter exercise supported foreground behavior; negative Dark Reader and
+uBlock Origin smokes confirm that blocked conversions do not masquerade as
+working browser-level extensions. See
+[`tests/corpus/README.md`](tests/corpus/README.md) for the exact commands and
+scope boundaries.
 
-#### Example
+## Design documents
 
-```bash
-# Using bunx to download Material Design File Icons
-bunx to-userscript download "https://chromewebstore.google.com/detail/material-icons-for-github/bggfcpfjbdkhfhfmkjpbhnkhnpjjeomc/" -o ublock-origin.xpi
-```
+- [`docs/quoid-safari-4.8-profile.md`](docs/quoid-safari-4.8-profile.md) —
+  normative manager contract and primary-source research.
+- [`docs/compatibility-roadmap.md`](docs/compatibility-roadmap.md) — scope,
+  acceptance gates, and remaining work.
+- [`docs/browser-ui.md`](docs/browser-ui.md) — local-only web architecture and
+  browser input limits.
+- [`docs/tampermonkey-black-box.md`](docs/tampermonkey-black-box.md) —
+  observation-only results from running one unchanged Quoid artifact in actual
+  Chrome and Firefox; Tampermonkey is not a supported output target.
+- [`docs/res-userscript-comparison.md`](docs/res-userscript-comparison.md) —
+  comparison with the bespoke RES userscript fork and the functionality that a
+  generic Quoid conversion cannot preserve.
+- [`docs/validation-2026-08-15.md`](docs/validation-2026-08-15.md) — exact
+  automated, corpus, and manager-native results for this overhaul.
 
-### `require`
-
-Generates a metadata block to `@require` another local userscript.
-
-**Syntax:** `to-userscript require <path-to-userscript>`
-
-#### Example
-
-```bash
-# Generate a main script that @requires the converted script
-to-userscript require ./material-design-fileicons.user.js | pbcopy
-```
-
-## How It Works
-
-For a detailed explanation of the internal conversion pipeline, see the **[Architecture Guide](docs/architecture.md)** _note: AI generated but proofread_.
-
-## What it can (and can't/shouldn't) convert
-
--  Extensions intended for one site should work well, extensions meant to apply some sort of enhancement to the entire web might not work quite as well
--  Extensions where the functionality is primarily browser API based (even though these are polyfilled most of the time it's not something useful for the functionality)
-  - E.g: An adblocker is a bad use case for this, as is something like a custom new tab page or similar, whereas an extension like "YouTube auto HD" might work really well
-
-
-
-## Troubleshooting & Advanced Usage
-
-### Content Security Policy (CSP) Issues
-
-Some websites have strict CSP rules that can prevent converted userscripts from functioning correctly (blocking data urls and blobs). If your script isn't working as expected on a specific site, you may need to adjust Tampermonkey's security settings.
-
-1.  In Tampermonkey, go to the **Dashboard**.
-2.  Click the **Settings** tab.
-3.  Change **Config mode** from "Beginner" to **"Advanced"**.
-4.  Scroll down to the **Security** section.
-5.  For the option **Modify existing Content Security headers**, select **"Remove entirely"**.
-
-## Resulting userscript output format:
-
-```js
-// ==UserScript==
-// ... Metadata Block ...
-// ==/UserScript==
-
-(function () {
-  // IIFE for scope isolation
-  "use strict";
-
-  // 1. UNIFIED POLYFILL is defined here
-  //    - messaging.template.js -> createEventBus, createRuntime
-  //    - abstractionLayer.*.template.js -> _storageSet, _fetch, etc.
-  //    - assetsGenerator code -> EXTENSION_ASSETS_MAP, _createAssetUrl
-  //    - polyfill.template.js -> buildPolyfill() which creates chrome.*
-
-  // 2. BACKGROUND SCRIPT ENVIRONMENT is defined and executed
-  //    - Runs all background scripts inside the polyfill's scope.
-  //    - This happens immediately on script start.
-
-  // 3. ORCHESTRATION LOGIC is defined and executed
-  //    - Checks if location.href matches a content_script pattern.
-  //    - If it matches:
-  //        - Calls `executeAllScripts()`.
-  //        - This function injects CSS and runs JS in phases:
-  //          - document-start
-  //          - document-end
-  //          - document-idle
-  //    - Registers GM_registerMenuCommand for options/popup pages.
-  //    - Options/Popup pages are rendered in a modal with an iframe.
-  //    - The iframe's content is populated with the inlined HTML and
-  //      a specialized 'postmessage' version of the polyfill.
-})();
-```
-
-## Contributing
-
-I welcome contributions! Especially to implement new chrome apis, or fix bugs.
+Review generated code and its compatibility report before installing it.

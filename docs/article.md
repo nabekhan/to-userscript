@@ -1,5 +1,11 @@
 # Converting browser extensions to userscripts
 
+> **Historical upstream design article.** This predates the fork's Quoid-only
+> compatibility contract, capability reports, hardened archive handling, and
+> private `MessagePort` bridge. See [`architecture.md`](architecture.md) and
+> [`quoid-safari-4.8-profile.md`](quoid-safari-4.8-profile.md) for current
+> behavior.
+
 ## TL;DR:
 
 - **GitHub Repository**: [Explosion-Scratch/to-userscript](https://github.com/explosion-scratch/to-userscript)

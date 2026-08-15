@@ -1,21 +1,21 @@
-// --- Abstraction Layer: PostMessage Target
-
+// --- Abstraction client for an opaque-origin sandboxed extension page
 let nextRequestId = 1;
-const pendingRequests = new Map(); // requestId -> { resolve, reject, timeout }
+const pendingRequests = new Map();
+const TO_USERSCRIPT_ABSTRACTION_BRIDGE = _getToUserscriptIframeBridge();
 
 function sendAbstractionRequest(method, args = []) {
   return new Promise((resolve, reject) => {
     const requestId = nextRequestId++;
-
     const timeout = setTimeout(() => {
       pendingRequests.delete(requestId);
-      reject(new Error(`PostMessage request timeout for method: ${method}`));
+      reject(new Error(`Abstraction request timed out: ${method}`));
     }, 10000);
 
     pendingRequests.set(requestId, { resolve, reject, timeout });
-
-    window.parent.postMessage({
-      type: "abstraction-request",
+    TO_USERSCRIPT_ABSTRACTION_BRIDGE.postMessage({
+      __toUserscriptAbstraction: true,
+      type: "request",
+      channelToken: _getToUserscriptChannelToken(),
       requestId,
       method,
       args,
@@ -23,23 +23,30 @@ function sendAbstractionRequest(method, args = []) {
   });
 }
 
-window.addEventListener("message", (event) => {
-  const { type, requestId, success, result, error } = event.data;
+TO_USERSCRIPT_ABSTRACTION_BRIDGE.addEventListener("message", (event) => {
+  const message = event.data;
+  if (
+    !message ||
+    message.__toUserscriptAbstraction !== true ||
+    message.type !== "response" ||
+    message.channelToken !== _getToUserscriptChannelToken()
+  ) {
+    return;
+  }
 
-  if (type === "abstraction-response") {
-    const pending = pendingRequests.get(requestId);
-    if (pending) {
-      clearTimeout(pending.timeout);
-      pendingRequests.delete(requestId);
+  const pending = pendingRequests.get(message.requestId);
+  if (!pending) return;
+  clearTimeout(pending.timeout);
+  pendingRequests.delete(message.requestId);
 
-      if (success) {
-        pending.resolve(result);
-      } else {
-        const err = new Error(error.message);
-        err.stack = error.stack;
-        pending.reject(err);
-      }
-    }
+  if (message.success) {
+    pending.resolve(message.result);
+  } else {
+    const error = new Error(
+      message.error?.message || "Abstraction request failed",
+    );
+    error.name = message.error?.name || "Error";
+    pending.reject(error);
   }
 });
 
@@ -59,28 +66,74 @@ async function _storageClear() {
   return sendAbstractionRequest("_storageClear");
 }
 
-async function _cookieList(details) {
-  return sendAbstractionRequest("_cookieList", [details]);
-}
+function createBridgedFetchResponse(record) {
+  if (!record?.__toUserscriptFetchResponse) {
+    throw new TypeError("Invalid fetch response from abstraction bridge");
+  }
+  const bytes =
+    record.body instanceof ArrayBuffer
+      ? record.body
+      : new Uint8Array(record.body || []).buffer;
+  const headers = new Headers(record.headers || []);
+  let bodyUsed = false;
 
-async function _cookieSet(details) {
-  return sendAbstractionRequest("_cookieSet", [details]);
-}
+  const consume = () => {
+    if (bodyUsed) {
+      return Promise.reject(new TypeError("Body has already been consumed"));
+    }
+    bodyUsed = true;
+    return Promise.resolve(bytes.slice(0));
+  };
 
-async function _cookieDelete(details) {
-  return sendAbstractionRequest("_cookieDelete", [details]);
+  return {
+    ok: record.status >= 200 && record.status < 300,
+    status: record.status,
+    statusText: record.statusText || "",
+    url: record.url || "",
+    redirected: Boolean(record.redirected),
+    type: "basic",
+    headers,
+    get bodyUsed() {
+      return bodyUsed;
+    },
+    arrayBuffer: () => consume(),
+    text: () => consume().then((buffer) => new TextDecoder().decode(buffer)),
+    json: () =>
+      consume().then((buffer) => JSON.parse(new TextDecoder().decode(buffer))),
+    blob: () =>
+      consume().then(
+        (buffer) =>
+          new Blob([buffer], { type: headers.get("content-type") || "" }),
+      ),
+    clone() {
+      if (bodyUsed) throw new TypeError("Cannot clone a consumed response");
+      return createBridgedFetchResponse({ ...record, body: bytes.slice(0) });
+    },
+  };
 }
 
 async function _fetch(url, options) {
-  return sendAbstractionRequest("_fetch", [url, options]);
+  if (options?.signal?.aborted) {
+    throw new DOMException("The operation was aborted", "AbortError");
+  }
+  const safeOptions = options
+    ? {
+        ...options,
+        signal: undefined,
+        headers:
+          options.headers instanceof Headers
+            ? Object.fromEntries(options.headers.entries())
+            : options.headers,
+      }
+    : undefined;
+  const record = await sendAbstractionRequest("_fetch", [url, safeOptions]);
+  return createBridgedFetchResponse(record);
 }
 
-function _registerMenuCommand(name, func) {
-  _warn("_registerMenuCommand called from iframe context:", name);
-  return sendAbstractionRequest("_registerMenuCommand", [
-    name,
-    func.toString(),
-  ]);
+function _registerMenuCommand() {
+  throw new Error(
+    "Menu commands are unavailable inside embedded extension pages",
+  );
 }
 
 function _openTab(url, active) {

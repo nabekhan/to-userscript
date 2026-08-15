@@ -2,7 +2,6 @@ const {
   normalizePath,
   convertMatchPatternToRegExp,
   convertMatchPatternToRegExpString,
-  replaceComments,
 } = require("./utils");
 const debug = require("debug")("to-userscript:output");
 const templateManager = require("./templateManager");
@@ -33,32 +32,26 @@ function prepareCssDataString(cssContents) {
 }
 
 /**
- * Processes manifest content scripts to structure JS and CSS data by run_at timing.
+ * Keeps each manifest content_scripts entry as an independent registration.
+ * Reusing a file in multiple registrations is intentional: the browser would
+ * execute that file whenever each matching registration applies.
+ *
  * @param {object} parsedManifest - The parsed manifest object.
  * @param {object} jsContents - Object mapping relative JS paths to their content.
  * @param {object} cssContents - Object mapping relative CSS paths to their content.
- * @returns {{scriptsToRun: object, cssToInject: object}} - Objects mapping run_at times to JS/CSS data.
+ * @returns {Array<object>} Ordered content-script registrations.
  */
-function structureScriptsAndCssByRunAt(
+function structureContentScriptRegistrations(
   parsedManifest,
   jsContents,
   cssContents,
 ) {
-  const scriptsToRun = {
-    "document-start": [],
-    "document-end": [],
-    "document-idle": [],
-  };
-  const cssToInject = {
-    "document-start": [],
-    "document-end": [],
-    "document-idle": [],
-  };
-  const processedJsPaths = new Set(); // Stores "path@runAt"
-  const processedCssPaths = new Set(); // Stores "path@runAt"
-
-  (parsedManifest.content_scripts || []).forEach((config) => {
-    const runAt = config.run_at?.replaceAll("_", "-") || "document-idle";
+  return (parsedManifest.content_scripts || []).map((config, index) => {
+    const safeConfig = config && typeof config === "object" ? config : {};
+    const runAt =
+      typeof safeConfig.run_at === "string"
+        ? safeConfig.run_at.replaceAll("_", "-")
+        : "document-idle";
     const validRunAt = [
       "document-start",
       "document-end",
@@ -67,70 +60,61 @@ function structureScriptsAndCssByRunAt(
       ? runAt
       : "document-idle";
 
-    if (config.js) {
-      config.js.forEach((jsPath) => {
+    const scripts = [];
+    const styles = [];
+
+    if (Array.isArray(safeConfig.js)) {
+      safeConfig.js.forEach((jsPath) => {
+        if (typeof jsPath !== "string") return;
         const normalizedPath = normalizePath(jsPath);
-        const processKey = `${normalizedPath}@${validRunAt}`;
-        if (jsContents[normalizedPath] && !processedJsPaths.has(processKey)) {
-          scriptsToRun[validRunAt].push({
+        if (Object.prototype.hasOwnProperty.call(jsContents, normalizedPath)) {
+          scripts.push({
             path: normalizedPath,
             content: jsContents[normalizedPath],
           });
-          processedJsPaths.add(processKey);
         }
       });
     }
 
-    if (config.css) {
-      config.css.forEach((cssPath) => {
+    if (Array.isArray(safeConfig.css)) {
+      safeConfig.css.forEach((cssPath) => {
+        if (typeof cssPath !== "string") return;
         const normalizedPath = normalizePath(cssPath);
-        const processKey = `${normalizedPath}@${validRunAt}`;
-        if (cssContents[normalizedPath] && !processedCssPaths.has(processKey)) {
-          cssToInject[validRunAt].push(normalizedPath);
-          processedCssPaths.add(processKey);
+        if (Object.prototype.hasOwnProperty.call(cssContents, normalizedPath)) {
+          styles.push(normalizedPath);
         }
       });
     }
-  });
 
-  return { scriptsToRun, cssToInject };
+    return {
+      index,
+      matches: safeConfig.matches === undefined ? [] : safeConfig.matches,
+      excludeMatches:
+        safeConfig.exclude_matches === undefined
+          ? []
+          : safeConfig.exclude_matches,
+      includeGlobs:
+        safeConfig.include_globs === undefined ? [] : safeConfig.include_globs,
+      excludeGlobs:
+        safeConfig.exclude_globs === undefined ? [] : safeConfig.exclude_globs,
+      allFrames: safeConfig.all_frames === true,
+      runAt: validRunAt,
+      scripts,
+      styles,
+    };
+  });
 }
 
 function buildBackgroundExecutionString(backgroundJsContents = {}, scriptName) {
-  const bgPaths = Object.keys(backgroundJsContents);
-  if (bgPaths.length === 0) return "";
-  const sanitizedScripts = bgPaths.map((p) => ({
-    path: normalizePath(p),
-    content: backgroundJsContents[p],
-  }));
-  const getContent = (str) => str.trim().replace(/^['"]use strict['"];?/, "");
-  return `
-const START_BACKGROUND_SCRIPT = (function(){
-  const backgroundPolyfill = buildPolyfill({ isBackground: true });
-  const scriptName = ${JSON.stringify(scriptName)};
-  const debug = ${JSON.stringify(`[${scriptName}]`)};
-  _log(debug + ' Executing background scripts...');
-
-  function executeBackgroundScripts(){
-    with(backgroundPolyfill){
-  ${sanitizedScripts
-    .map((s) => `    // BG: ${s.path}\n${getContent(s.content)}`)
-    .join("\n\n")}
-    }
-  }
-
-  executeBackgroundScripts.call(backgroundPolyfill);
-
-  _log(debug + ' Background scripts execution complete.');
-});
-
-setTimeout(() => {
-  // Wait for things to be defined
-  START_BACKGROUND_SCRIPT();
-}, 10);
-_log("START_BACKGROUND_SCRIPT", START_BACKGROUND_SCRIPT);
-// End background script environment
-`;
+  return scriptAssembler.generateBackgroundExecutionLogic(
+    Object.fromEntries(
+      Object.entries(backgroundJsContents).map(([filePath, source]) => [
+        normalizePath(filePath),
+        source,
+      ]),
+    ),
+    scriptName,
+  );
 }
 
 /**
@@ -146,6 +130,7 @@ async function buildUserScript({
   locale,
   target = "userscript", // Build target
   ignoredAssets = null, // Ignored asset extensions
+  compatibilityReport = null,
 }) {
   debug("Generating unified assets map...");
   const assetGenerator = new AssetGenerator(
@@ -156,23 +141,29 @@ async function buildUserScript({
   const { assetsMap, optionsPagePath, popupPagePath } =
     await assetGenerator.generateAssetsMap(parsedManifest);
 
-  const extensionCssString = prepareCssDataString(cssContents);
+  const processedCssContents = {};
+  for (const [cssPath, cssContent] of Object.entries(cssContents)) {
+    if (!extensionRoot) {
+      processedCssContents[cssPath] = cssContent;
+      continue;
+    }
+    const absoluteCssPath = await assetGenerator.validateAssetPath(
+      cssPath,
+      extensionRoot,
+    );
+    processedCssContents[cssPath] =
+      await assetGenerator.processAssetRecursively(
+        cssContent,
+        absoluteCssPath,
+        "CSS",
+      );
+  }
 
-  const contentScriptConfigsForMatching = (
-    parsedManifest.content_scripts || []
-  ).map((cs) => ({
-    matches: cs.matches || [],
-    // No need for js, css, run_at here, only matching patterns
-  }));
-  const contentScriptConfigsForMatchingString = JSON.stringify(
-    contentScriptConfigsForMatching,
-    null,
-    2,
-  );
+  const extensionCssString = prepareCssDataString(processedCssContents);
 
   const injectedManifestString = JSON.stringify(parsedManifest);
 
-  const { scriptsToRun, cssToInject } = structureScriptsAndCssByRunAt(
+  const contentScriptRegistrations = structureContentScriptRegistrations(
     parsedManifest,
     jsContents,
     cssContents,
@@ -186,8 +177,7 @@ async function buildUserScript({
 
   const combinedExecutionLogicString =
     scriptAssembler.generateCombinedExecutionLogic(
-      scriptsToRun,
-      cssToInject,
+      contentScriptRegistrations,
       scriptName,
     );
 
@@ -240,8 +230,6 @@ async function buildUserScript({
   const replacements = {
     "{{SCRIPT_NAME}}": JSON.stringify(scriptName),
     "{{INJECTED_MANIFEST}}": injectedManifestString,
-    "{{CONTENT_SCRIPT_CONFIGS_FOR_MATCHING_ONLY}}":
-      contentScriptConfigsForMatchingString,
     "{{EXTENSION_CSS_DATA}}": extensionCssString, // Pass the actual CSS data object literal
     "{{CONVERT_MATCH_PATTERN_FUNCTION_STRING}}":
       convertMatchPatternToRegExpString.toString(),
@@ -262,24 +250,69 @@ async function buildUserScript({
     "{{USED_LOCALE}}": JSON.stringify(locale?.__locale || "en"),
   };
 
-  let orchestrationLogic = orchestrationTemplate;
-  for (const [placeholder, value] of Object.entries(replacements)) {
-    // Use a robust regex for replacement
-    const regex = new RegExp(
-      placeholder.replace(/[-\/\\^$*+?.()|[\]{}]/g, "\\$&"),
-      "g",
-    );
-    // Ensure $ signs in the replacement value are properly escaped
-    const safeValue =
-      typeof value === "string" ? value.replace(/\$/g, "$$$$") : value;
-    orchestrationLogic = orchestrationLogic.replace(regex, safeValue);
-  }
+  // Replace placeholders in one pass. A callback keeps `$` sequences literal,
+  // and the single pass prevents extension source containing `{{...}}` from
+  // being interpreted as another orchestration placeholder.
+  const placeholderPattern = new RegExp(
+    Object.keys(replacements)
+      .map((placeholder) =>
+        placeholder.replace(/[-\/\\^$*+?.()|[\]{}]/g, "\\$&"),
+      )
+      .join("|"),
+    "g",
+  );
+  const orchestrationLogic = orchestrationTemplate.replace(
+    placeholderPattern,
+    (placeholder) => String(replacements[placeholder]),
+  );
+
+  const compatibilityString = compatibilityReport
+    ? `
+    // Static conversion capability report. The CLI can also write this as JSON.
+    const TO_USERSCRIPT_COMPATIBILITY_REPORT = Object.freeze(${JSON.stringify(
+      compatibilityReport,
+    )});
+    if (TO_USERSCRIPT_COMPATIBILITY_REPORT.viability !== "compatible") {
+      _warn(
+        "Conversion compatibility: " +
+          TO_USERSCRIPT_COMPATIBILITY_REPORT.viability +
+          " for " +
+          TO_USERSCRIPT_COMPATIBILITY_REPORT.profile,
+        TO_USERSCRIPT_COMPATIBILITY_REPORT.findings.filter(
+          (finding) => finding.required &&
+            (finding.status === "partial" || finding.status === "unsupported"),
+        ),
+      );
+    }
+  `
+    : "";
+
+  const securityBootstrapString = `
+    const TO_USERSCRIPT_CHANNEL_TOKEN = (() => {
+      if (
+        typeof crypto === "undefined" ||
+        typeof crypto.getRandomValues !== "function"
+      ) {
+        throw new Error("Secure browser randomness is required for the converted extension bridge");
+      }
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    })();
+  `;
+
+  const startupGuardString = scriptAssembler.generateStartupGuard(
+    parsedManifest._id,
+  );
 
   let finalScript = [
     metadataBlock,
     "(function() {",
+    startupGuardString,
     "    // - Logging",
     loggingString,
+    compatibilityString,
+    securityBootstrapString,
     "    // - Unified Polyfill",
     polyfillString,
     "   // - Background Script Environment",
@@ -291,9 +324,7 @@ async function buildUserScript({
     "})();",
   ].join("\n");
 
-  finalScript = replaceComments(finalScript);
-
   return finalScript;
 }
 
-module.exports = { buildUserScript };
+module.exports = { buildUserScript, structureContentScriptRegistrations };

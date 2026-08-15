@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; base-uri 'self'; connect-src 'none'; form-action 'none'; object-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; worker-src 'self' blob:"
+    />
+    <meta
+      name="description"
+      content="Convert a browser extension package to a userscript entirely in your browser."
+    />
+    <title>Extension to Userscript</title>
+    <script type="module" src="/main.js"></script>
+  </head>
+  <body>
+    <header class="site-header">
+      <a class="brand" href="./" aria-label="Extension to Userscript home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" role="img">
+            <path d="M8.5 6.5h9l6 6v13h-15z" />
+            <path d="M17.5 6.5v6h6M5.5 10.5h3M5.5 16h3M5.5 21.5h3" />
+          </svg>
+        </span>
+        <span>Extension to Userscript</span>
+      </a>
+      <a
+        class="github-link"
+        href="https://github.com/nabekhan/to-userscript"
+        target="_blank"
+        rel="noreferrer"
+      >
+        Source code
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <path d="M7 4h9v9M16 4 6 14" />
+        </svg>
+      </a>
+    </header>
+
+    <main>
+      <section class="hero" aria-labelledby="page-title">
+        <div class="eyebrow"><span></span> Private by design</div>
+        <h1 id="page-title">Turn an extension into a userscript.</h1>
+        <p class="hero-copy">
+          Choose a browser extension package. The conversion happens on this
+          device, and a compatibility check tells you what will—and will
+          not—work before you download anything.
+        </p>
+        <div class="privacy-proof" role="note">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M7.5 10V7.5a4.5 4.5 0 0 1 9 0V10M5.5 10h13v10h-13z" />
+          </svg>
+          <div>
+            <strong>Your files stay local</strong>
+            <span>No upload endpoint, account, or server-side conversion.</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="workspace" aria-label="Extension converter">
+        <ol class="step-rail" aria-label="Conversion steps">
+          <li class="active"><span>1</span> Choose</li>
+          <li><span>2</span> Check</li>
+          <li><span>3</span> Download</li>
+        </ol>
+
+        <div class="panel input-panel">
+          <div class="panel-heading">
+            <div>
+              <span class="section-label">Step 1</span>
+              <h2>Choose an extension</h2>
+            </div>
+            <button class="text-button" id="reset-button" type="button" hidden>
+              Start over
+            </button>
+          </div>
+
+          <div class="drop-zone" id="drop-zone" aria-describedby="drop-help">
+            <div class="drop-icon" aria-hidden="true">
+              <svg viewBox="0 0 32 32">
+                <path d="M7 5.5h12l6 6v15H7z" />
+                <path d="M19 5.5v6h6M16 15v7M12.5 18.5h7" />
+              </svg>
+            </div>
+            <strong id="drop-title">Drop a ZIP, XPI, or CRX here</strong>
+            <span id="drop-help"
+              >or choose a package or unpacked extension folder</span
+            >
+            <div class="file-actions">
+              <button class="primary-button" id="archive-button" type="button">
+                Choose ZIP / XPI / CRX
+              </button>
+              <button class="secondary-button" id="folder-button" type="button">
+                Choose folder
+              </button>
+            </div>
+            <input
+              id="archive-input"
+              type="file"
+              accept=".zip,.xpi,.crx,application/zip,application/x-xpinstall"
+              hidden
+            />
+            <input
+              id="folder-input"
+              type="file"
+              webkitdirectory
+              directory
+              multiple
+              hidden
+            />
+          </div>
+
+          <div class="selected-file" id="selected-file" hidden>
+            <span class="selected-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24">
+                <path d="M6 3.5h8l4 4v13H6zM14 3.5v4h4" />
+              </svg>
+            </span>
+            <div>
+              <strong id="selected-name"></strong>
+              <span id="selected-meta"></span>
+            </div>
+            <span class="file-check" aria-label="Ready">✓</span>
+          </div>
+
+          <div class="target-card" role="note" aria-label="Conversion target">
+            <span class="target-mark" aria-hidden="true">U</span>
+            <span>
+              <strong>Userscripts for Safari</strong>
+              <small>Built for Quoid Userscripts 4.8 compatibility</small>
+            </span>
+            <em>Target</em>
+          </div>
+
+          <div class="status-box" id="status-box" aria-live="polite" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <div>
+              <strong id="status-title">Reading extension</strong>
+              <span id="status-detail">This stays on your device.</span>
+            </div>
+            <button class="text-button" id="cancel-button" type="button">
+              Cancel
+            </button>
+          </div>
+
+          <div class="error-box" id="error-box" role="alert" hidden>
+            <strong>Conversion could not finish</strong>
+            <span id="error-message"></span>
+          </div>
+        </div>
+
+        <section
+          class="panel results-panel"
+          id="results-panel"
+          aria-labelledby="results-title"
+          hidden
+        >
+          <div class="panel-heading results-heading">
+            <div>
+              <span class="section-label">Steps 2 &amp; 3</span>
+              <h2 id="results-title">Compatibility report</h2>
+            </div>
+            <span class="viability-badge" id="viability-badge"></span>
+          </div>
+
+          <div class="extension-summary">
+            <div
+              class="extension-monogram"
+              id="extension-monogram"
+              aria-hidden="true"
+            ></div>
+            <div>
+              <h3 id="extension-name"></h3>
+              <p id="extension-description"></p>
+            </div>
+            <span id="extension-version"></span>
+          </div>
+
+          <div class="score-grid" id="score-grid"></div>
+
+          <div class="diagnostics-heading">
+            <h3>What needs attention</h3>
+            <span id="diagnostics-count"></span>
+          </div>
+          <div class="diagnostics-list" id="diagnostics-list"></div>
+
+          <details class="limitations" id="warnings-details" hidden>
+            <summary>
+              Other conversion notes <span id="warnings-count"></span>
+            </summary>
+            <ul id="warnings-list"></ul>
+          </details>
+
+          <div class="download-card">
+            <div>
+              <strong id="download-heading">Review complete</strong>
+              <span id="download-copy"
+                >Keep the report beside the generated userscript.</span
+              >
+            </div>
+            <div class="download-actions">
+              <button class="primary-button" id="download-script" type="button">
+                Download userscript
+              </button>
+              <button
+                class="secondary-button"
+                id="download-report"
+                type="button"
+              >
+                Download report
+              </button>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <section class="explainers" aria-label="How it works">
+        <article>
+          <span>01</span>
+          <h2>Read locally</h2>
+          <p>
+            ZIP, XPI, CRX, and folder contents are read by a browser worker. No
+            extension file is posted anywhere.
+          </p>
+        </article>
+        <article>
+          <span>02</span>
+          <h2>Check honestly</h2>
+          <p>
+            Manifest features and extension API use are compared with Quoid
+            Userscripts’ implemented adapter.
+          </p>
+        </article>
+        <article>
+          <span>03</span>
+          <h2>Export both</h2>
+          <p>
+            Download the generated <code>.user.js</code> and a machine-readable
+            compatibility report.
+          </p>
+        </article>
+      </section>
+    </main>
+
+    <footer>
+      <p>Local browser tool · Review generated code before installing it.</p>
+      <p>
+        Conversion cannot reproduce browser-level APIs that userscript managers
+        do not expose.
+      </p>
+    </footer>
+  </body>
+</html>

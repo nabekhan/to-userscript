@@ -11,10 +11,53 @@ const { generateMetadata } = require("./metadataGenerator");
 const { buildUserScript } = require("./outputBuilder");
 const { normalizePath } = require("./utils");
 const { getLocalizedName, getLocalizedDescription } = require("./locales");
+const { analyzeCapabilities } = require("./capabilityAnalyzer");
+const { writeFileAtomic } = require("./atomicWrite");
+
+const GRANT_ANALYSIS_EXTENSIONS = new Set([
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".html",
+  ".htm",
+]);
+
+async function collectGrantAnalysisSources(extensionRoot, excludedPaths = []) {
+  const excluded = new Set(
+    excludedPaths.filter(Boolean).map((filePath) => path.resolve(filePath)),
+  );
+  const sources = {};
+  const directories = [extensionRoot];
+
+  while (directories.length > 0) {
+    const directory = directories.pop();
+    const entries = await fs.readdir(directory, { withFileTypes: true });
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const absolutePath = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        directories.push(absolutePath);
+      } else if (
+        entry.isFile() &&
+        !excluded.has(path.resolve(absolutePath)) &&
+        GRANT_ANALYSIS_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+      ) {
+        const relativePath = normalizePath(
+          path.relative(extensionRoot, absolutePath),
+        );
+        sources[relativePath] = await fs.readFile(absolutePath, "utf8");
+      }
+    }
+  }
+
+  return sources;
+}
 
 /**
  * Converts a browser extension to a userscript or vanilla JS file.
- * This is a pure library function with no CLI dependencies.
+ * This is the CLI-independent library entry point. It reads packaged files
+ * and atomically writes the requested artifact/report, so it is not a pure
+ * function.
  *
  * @param {Object} config - Configuration object
  * @param {string} config.inputDir - Absolute path to the extension directory
@@ -29,8 +72,12 @@ async function convertExtension(config) {
     inputDir,
     outputFile,
     target = "userscript",
+    profile = "quoid",
     locale: preferredLocale,
     ignoredAssets,
+    compatibilityReportFile,
+    failOnBlocked = false,
+    force = false,
   } = config;
 
   // Validate configuration
@@ -46,9 +93,30 @@ async function convertExtension(config) {
     throw new Error('config.target must be "userscript" or "vanilla"');
   }
 
+  if (typeof force !== "boolean") {
+    throw new TypeError("config.force must be a boolean");
+  }
+
   // Normalize paths
   const normalizedInputDir = normalizePath(path.resolve(inputDir));
   const normalizedOutputFile = normalizePath(path.resolve(outputFile));
+  let normalizedReportFile = null;
+  if (compatibilityReportFile !== undefined) {
+    if (
+      typeof compatibilityReportFile !== "string" ||
+      compatibilityReportFile.trim().length === 0
+    ) {
+      throw new TypeError(
+        "config.compatibilityReportFile must be a non-empty string",
+      );
+    }
+    normalizedReportFile = normalizePath(path.resolve(compatibilityReportFile));
+    if (normalizedReportFile === normalizedOutputFile) {
+      throw new Error(
+        "Compatibility report path must differ from the userscript output path",
+      );
+    }
+  }
   const manifestPath = path.join(normalizedInputDir, "manifest.json");
 
   try {
@@ -75,7 +143,7 @@ async function convertExtension(config) {
         throw new Error(`Input directory not found: ${normalizedInputDir}`);
       }
       throw new Error(
-        `Cannot access input directory: ${normalizedInputDir} - ${error.message}`
+        `Cannot access input directory: ${normalizedInputDir} - ${error.message}`,
       );
     }
 
@@ -95,7 +163,7 @@ async function convertExtension(config) {
     const localizedName = getLocalizedName(parsedManifest, locale);
     const localizedDescription = getLocalizedDescription(
       parsedManifest,
-      locale
+      locale,
     );
 
     debug("Manifest parsed: %s v%s", localizedName, parsedManifest.version);
@@ -108,7 +176,7 @@ async function convertExtension(config) {
     const contentScriptConfigs = parsedManifest.content_scripts || [];
     if (contentScriptConfigs.length === 0) {
       debug(
-        "Warning: No content scripts found in manifest. Output might be empty or non-functional."
+        "Warning: No content scripts found in manifest. Output might be empty or non-functional.",
       );
     }
 
@@ -116,7 +184,7 @@ async function convertExtension(config) {
     debug("Processing content scripts and styles...");
     const resourceResult = await readScriptsAndStyles(
       normalizedInputDir,
-      contentScriptConfigs
+      contentScriptConfigs,
     );
 
     if (!resourceResult) {
@@ -128,7 +196,7 @@ async function convertExtension(config) {
     debug(
       "Processed %d JS file(s) and %d CSS file(s)",
       Object.keys(jsContents).length,
-      Object.keys(cssContents).length
+      Object.keys(cssContents).length,
     );
 
     // Process background scripts
@@ -138,13 +206,33 @@ async function convertExtension(config) {
 
     const backgroundJsContents = await readBackgroundScripts(
       normalizedInputDir,
-      backgroundScriptsList
+      backgroundScriptsList,
     );
 
     if (backgroundScriptsList.length > 0) {
       debug(
         "Processed %d background script(s)",
-        Object.keys(backgroundJsContents).length
+        Object.keys(backgroundJsContents).length,
+      );
+    }
+
+    const compatibilityReport =
+      target === "userscript"
+        ? analyzeCapabilities(parsedManifest, {
+            ...jsContents,
+            ...backgroundJsContents,
+          })
+        : null;
+
+    if (failOnBlocked && compatibilityReport?.viability === "blocked") {
+      const blockers = compatibilityReport.findings
+        .filter(
+          (finding) => finding.required && finding.status === "unsupported",
+        )
+        .map((finding) => finding.capability)
+        .join(", ");
+      throw new Error(
+        `Compatibility analysis blocked conversion for ${profile}: ${blockers}`,
       );
     }
 
@@ -152,11 +240,25 @@ async function convertExtension(config) {
     let metadataBlock = "";
     if (target === "userscript") {
       debug("Generating userscript metadata...");
-      const requiredGmGrants = getRequiredGmGrants(target);
+      const grantAnalysisSources = await collectGrantAnalysisSources(
+        normalizedInputDir,
+        [normalizedOutputFile, normalizedReportFile],
+      );
+      const requiredGmGrants = getRequiredGmGrants(
+        target,
+        profile,
+        parsedManifest,
+        {
+          ...grantAnalysisSources,
+          ...jsContents,
+          ...backgroundJsContents,
+        },
+      );
       metadataBlock = generateMetadata(
         parsedManifest,
         requiredGmGrants,
-        normalizedInputDir
+        normalizedInputDir,
+        profile,
       );
     }
 
@@ -172,15 +274,24 @@ async function convertExtension(config) {
       locale,
       target,
       ignoredAssets, // Pass ignored assets to buildUserScript
+      compatibilityReport,
     });
 
-    // Ensure output directory exists
-    const outputDir = path.dirname(normalizedOutputFile);
-    await fs.mkdir(outputDir, { recursive: true });
-
-    // Write output file
+    // Publish complete artifacts atomically so a failed write never leaves a
+    // truncated userscript that still looks installable.
     debug("Writing output to: %s", normalizedOutputFile);
-    await fs.writeFile(normalizedOutputFile, finalScriptContent, "utf-8");
+    await writeFileAtomic(normalizedOutputFile, finalScriptContent, {
+      encoding: "utf8",
+      force,
+    });
+
+    if (normalizedReportFile && compatibilityReport) {
+      await writeFileAtomic(
+        normalizedReportFile,
+        `${JSON.stringify(compatibilityReport, null, 2)}\n`,
+        { encoding: "utf8", force },
+      );
+    }
 
     // Get file stats for response
     const outputStats = await fs.stat(normalizedOutputFile);
@@ -191,6 +302,9 @@ async function convertExtension(config) {
       success: true,
       outputFile: normalizedOutputFile,
       target,
+      profile: target === "userscript" ? profile : null,
+      compatibility: compatibilityReport,
+      compatibilityReportFile: normalizedReportFile,
       extension: {
         name: localizedName,
         version: parsedManifest.version,
@@ -202,14 +316,23 @@ async function convertExtension(config) {
         backgroundScripts: Object.keys(backgroundJsContents).length,
         outputSize: outputStats.size,
       },
-      warnings: [], // Could be populated with non-fatal issues
+      warnings: (compatibilityReport?.findings || [])
+        .filter(
+          (finding) =>
+            finding.required &&
+            (finding.status === "partial" || finding.status === "unsupported"),
+        )
+        .map(
+          (finding) =>
+            `${finding.status}: ${finding.capability} — ${finding.description}`,
+        ),
     };
   } catch (error) {
     debug("Conversion failed: %s", error.message);
 
     // Re-throw with additional context but preserve original error
     const enhancedError = new Error(
-      `Extension conversion failed: ${error.message}`
+      `Extension conversion failed: ${error.message}`,
     );
     enhancedError.originalError = error;
     enhancedError.inputDir = normalizedInputDir;
@@ -221,5 +344,6 @@ async function convertExtension(config) {
 }
 
 module.exports = {
+  collectGrantAnalysisSources,
   convertExtension,
 };

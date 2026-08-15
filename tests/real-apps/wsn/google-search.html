@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Keyboard navigation fixture - Google Search</title>
+    <style>
+      body {
+        margin: 0;
+        color: #202124;
+        font:
+          16px Arial,
+          sans-serif;
+      }
+
+      #searchform {
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        padding: 20px 8vw;
+        background: white;
+        border-bottom: 1px solid #dadce0;
+      }
+
+      input[name="q"] {
+        width: min(620px, 80vw);
+        padding: 12px 18px;
+        font: inherit;
+        border: 1px solid #dfe1e5;
+        border-radius: 24px;
+      }
+
+      #rcnt {
+        width: min(680px, 84vw);
+        margin: 28px 8vw;
+      }
+
+      .g {
+        margin-bottom: 34px;
+      }
+
+      .r {
+        position: relative;
+      }
+
+      .r > a {
+        color: #1a0dab;
+        text-decoration: none;
+      }
+
+      h3 {
+        margin: 4px 0;
+        font-size: 20px;
+        font-weight: normal;
+      }
+
+      .snippet {
+        margin: 5px 0;
+        line-height: 1.45;
+      }
+    </style>
+  </head>
+  <body>
+    <form id="searchform" role="search">
+      <label>
+        <span hidden>Search</span>
+        <input name="q" value="keyboard fixture" autocomplete="off" />
+      </label>
+    </form>
+    <main id="rcnt">
+      <div id="search">
+        <div id="rso">
+          <article class="g" data-result="one">
+            <div>
+              <div class="r">
+                <a
+                  href="https://www.google.com/search?q=keyboard-fixture#result-one"
+                >
+                  <h3>First local result</h3>
+                </a>
+              </div>
+              <p class="snippet">
+                A stable first result for keyboard navigation.
+              </p>
+            </div>
+          </article>
+          <article class="g" data-result="two">
+            <div>
+              <div class="r">
+                <a
+                  href="https://www.google.com/search?q=keyboard-fixture#result-two"
+                >
+                  <h3>Second local result</h3>
+                </a>
+              </div>
+              <p class="snippet">
+                A same-document destination used to observe storage.
+              </p>
+            </div>
+          </article>
+          <article class="g" data-result="three">
+            <div>
+              <div class="r">
+                <a
+                  href="https://www.google.com/search?q=keyboard-fixture#result-three"
+                >
+                  <h3>Third local result</h3>
+                </a>
+              </div>
+              <p class="snippet">
+                A stable third result for previous navigation.
+              </p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

@@ -6,8 +6,21 @@
   "bin": {
     "to-userscript": "src/cli/index.js"
   },
+  "files": [
+    "src/",
+    "CLI_README.md"
+  ],
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test",
+    "test:e2e:chromium": "playwright test --project=chromium",
+    "test:e2e:firefox": "playwright test --project=firefox",
+    "test:e2e:webkit": "playwright test --project=webkit",
+    "web:dev": "vite --config vite.config.mjs",
+    "web:build": "vite build --config vite.config.mjs",
+    "web:preview": "vite preview --config vite.config.mjs",
+    "test:web:e2e": "playwright test --config playwright.web.config.js",
     "start": "node src/cli/index.js",
     "cli": "node src/cli/index.js"
   },
@@ -15,25 +28,31 @@
     "userscript",
     "extension",
     "converter",
-    "tampermonkey",
-    "greasemonkey"
+    "safari",
+    "quoid"
   ],
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "acorn": "8.15.0",
     "chalk": "^4.1.2",
     "cli-progress": "^3.12.0",
     "debug": "^4.3.4",
+    "fflate": "0.8.2",
     "fs-extra": "^11.2.0",
-    "isomorphic-fetch": "^3.0.0",
     "ora": "^5.4.1",
     "prettier": "^3.5.3",
     "terser": "^5.36.0",
-    "tmp": "^0.2.3",
+    "tmp": "^0.2.7",
     "yargs": "^17.7.2",
-    "yauzl": "^3.0.0"
+    "yauzl": "^3.4.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.62.1",
+    "vite": "8.2.1",
+    "vitest": "4.1.10"
   },
   "engines": {
-    "node": ">=14.0.0"
+    "node": ">=20.19.0"
   }
 }

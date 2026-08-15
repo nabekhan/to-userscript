@@ -1,6 +1,9 @@
 const fs = require("fs");
 const path = require("path");
 const debug = require("debug")("to-userscript:icon");
+const { resolveContainedFileSync } = require("./pathSafety");
+const { normalizeManifestResourcePath } = require("./extensionReference");
+const MAX_ICON_BYTES = 10 * 1024 * 1024;
 
 function getMimeTypeFromExt(ext) {
   switch (ext.toLowerCase()) {
@@ -45,7 +48,19 @@ function getIcon(manifest, extensionRoot) {
   const iconRel = manifest.icons[bestSize];
 
   try {
-    const iconPath = path.join(extensionRoot, iconRel);
+    const iconPath = resolveContainedFileSync(
+      extensionRoot,
+      normalizeManifestResourcePath(iconRel),
+    );
+    const stats = fs.statSync(iconPath);
+    if (!stats.isFile() || stats.size > MAX_ICON_BYTES) {
+      debug(
+        "Ignoring invalid or oversized icon: %s (%d bytes)",
+        iconRel,
+        stats.size,
+      );
+      return null;
+    }
     const data = fs.readFileSync(iconPath);
     const ext = path.extname(iconPath).substring(1);
     const mime = getMimeTypeFromExt(ext);
@@ -58,4 +73,4 @@ function getIcon(manifest, extensionRoot) {
   }
 }
 
-module.exports = { getIcon };
+module.exports = { getIcon, MAX_ICON_BYTES };

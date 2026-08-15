@@ -1,7 +1,10 @@
-const { normalizePath, scriptBlacklist } = require("./utils");
 const fs = require("fs").promises;
-const path = require("path");
 const debug = require("debug")("to-userscript:resources");
+const { normalizeManifestResourcePath } = require("./extensionReference");
+const {
+  isUnsafeExtensionPathError,
+  resolveContainedFile,
+} = require("./pathSafety");
 
 /**
  * Validates that a file exists and is readable
@@ -47,14 +50,6 @@ async function readScript(filePath) {
     const errorMsg = `Error reading script file ${filePath}: ${error.message}`;
     debug("Error reading script file %s: %s", filePath, error.message);
 
-    if (
-      error.message.includes("not found") ||
-      error.message.includes("not readable")
-    ) {
-      debug("Returning empty content for inaccessible script: %s", filePath);
-      return "";
-    }
-
     throw new Error(errorMsg);
   }
 }
@@ -76,15 +71,6 @@ async function readCSS(filePath) {
   } catch (error) {
     const errorMsg = `Error reading CSS file ${filePath}: ${error.message}`;
     debug("Error reading CSS file %s: %s", filePath, error.message);
-
-    // For CSS files, missing files are less critical than JS files
-    if (
-      error.message.includes("not found") ||
-      error.message.includes("not readable")
-    ) {
-      debug("Returning empty content for inaccessible CSS: %s", filePath);
-      return "";
-    }
 
     throw new Error(errorMsg);
   }
@@ -148,33 +134,23 @@ async function readScriptsAndStyles(baseDir, contentScriptConfigs) {
             );
           }
 
-          const relativePath = normalizePath(jsPath);
+          const relativePath = normalizeManifestResourcePath(jsPath);
           if (!processedJsPaths.has(relativePath)) {
-            if (
-              Object.keys(scriptBlacklist).includes(path.basename(relativePath))
-            ) {
-              debug("Skipping JS: %s (blacklisted)", relativePath);
-              jsContents[relativePath] =
-                scriptBlacklist[path.basename(relativePath)];
-              processedJsPaths.add(relativePath);
-            } else {
-              const fullPath = path.join(baseDir, relativePath);
-              debug("Reading JS: %s", relativePath);
+            const fullPath = await resolveContainedFile(baseDir, relativePath);
+            debug("Reading JS: %s", relativePath);
 
-              try {
-                jsContents[relativePath] = await readScript(fullPath);
-                processedJsPaths.add(relativePath);
-              } catch (scriptError) {
-                errors.push(
-                  `Failed to read JS file ${relativePath}: ${scriptError.message}`,
-                );
-                // Continue processing other files even if one fails
-                jsContents[relativePath] = ""; // Use empty content as fallback
-                processedJsPaths.add(relativePath);
-              }
+            try {
+              jsContents[relativePath] = await readScript(fullPath);
+              processedJsPaths.add(relativePath);
+            } catch (scriptError) {
+              if (isUnsafeExtensionPathError(scriptError)) throw scriptError;
+              errors.push(
+                `Failed to read JS file ${relativePath}: ${scriptError.message}`,
+              );
             }
           }
         } catch (error) {
+          if (isUnsafeExtensionPathError(error)) throw error;
           const errorMsg = `Error processing JS path at config[${configIndex}].js[${jsIndex}]: ${error.message}`;
           errors.push(errorMsg);
           debug(
@@ -197,24 +173,24 @@ async function readScriptsAndStyles(baseDir, contentScriptConfigs) {
             );
           }
 
-          const relativePath = normalizePath(cssPath);
+          const relativePath = normalizeManifestResourcePath(cssPath);
           if (!processedCssPaths.has(relativePath)) {
-            const fullPath = path.join(baseDir, relativePath);
+            const fullPath = await resolveContainedFile(baseDir, relativePath);
             debug("Reading CSS: %s", relativePath);
 
             try {
               cssContents[relativePath] = await readCSS(fullPath);
               processedCssPaths.add(relativePath);
             } catch (cssError) {
+              if (isUnsafeExtensionPathError(cssError)) throw cssError;
               errors.push(
                 `Failed to read CSS file ${relativePath}: ${cssError.message}`,
               );
               // Continue processing other files even if one fails
-              cssContents[relativePath] = "";
-              processedCssPaths.add(relativePath);
             }
           }
         } catch (error) {
+          if (isUnsafeExtensionPathError(error)) throw error;
           const errorMsg = `Error processing CSS path at config[${configIndex}].css[${cssIndex}]: ${error.message}`;
           errors.push(errorMsg);
           debug(
@@ -236,23 +212,11 @@ async function readScriptsAndStyles(baseDir, contentScriptConfigs) {
     );
     errors.forEach((error, index) => debug("  %d. %s", index + 1, error));
 
-    // Only throw if we couldn't read any files at all
-    const totalExpectedFiles = contentScriptConfigs.reduce((count, config) => {
-      return (
-        count +
-        (config.js ? config.js.length : 0) +
-        (config.css ? config.css.length : 0)
-      );
-    }, 0);
-
-    const totalReadFiles =
-      Object.keys(jsContents).length + Object.keys(cssContents).length;
-
-    if (totalReadFiles === 0 && totalExpectedFiles > 0) {
-      throw new Error(
-        `Failed to read any of the ${totalExpectedFiles} expected script/style files. Check file paths and permissions.`,
-      );
-    }
+    throw new Error(
+      `Failed to read required content-script resources:\n${errors
+        .map((error) => `- ${error}`)
+        .join("\n")}`,
+    );
   }
 
   debug(
@@ -302,27 +266,26 @@ async function readBackgroundScripts(baseDir, bgScripts = []) {
         );
       }
 
-      const rel = normalizePath(bgPath);
+      const rel = normalizeManifestResourcePath(bgPath);
       if (processed.has(rel)) {
         debug("Skipping duplicate background script: %s", rel);
         continue;
       }
 
       debug("Reading Background JS: %s", rel);
-      const full = path.join(baseDir, rel);
+      const full = await resolveContainedFile(baseDir, rel);
 
       try {
         bgContents[rel] = await readScript(full);
         processed.add(rel);
       } catch (scriptError) {
+        if (isUnsafeExtensionPathError(scriptError)) throw scriptError;
         errors.push(
           `Failed to read background script ${rel}: ${scriptError.message}`,
         );
-        // Add empty content as fallback
-        bgContents[rel] = "";
-        processed.add(rel);
       }
     } catch (error) {
+      if (isUnsafeExtensionPathError(error)) throw error;
       const errorMsg = `Error processing background script at index ${index}: ${error.message}`;
       errors.push(errorMsg);
       debug(
@@ -341,12 +304,11 @@ async function readBackgroundScripts(baseDir, bgScripts = []) {
     );
     errors.forEach((error, index) => debug("  %d. %s", index + 1, error));
 
-    // Only throw if we couldn't read any background scripts at all
-    if (Object.keys(bgContents).length === 0 && bgScripts.length > 0) {
-      throw new Error(
-        `Failed to read any of the ${bgScripts.length} expected background scripts. Check file paths and permissions.`,
-      );
-    }
+    throw new Error(
+      `Failed to read required background scripts:\n${errors
+        .map((error) => `- ${error}`)
+        .join("\n")}`,
+    );
   }
 
   debug(

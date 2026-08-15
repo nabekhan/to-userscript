@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Basic conversion fixture",
+  "version": "1.2.3",
+  "description": "Exercises the complete Node conversion path",
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": ["https://example.test/*"],
+      "js": ["content/first.js", "content/second.js"],
+      "css": ["content/style.css"],
+      "run_at": "document_end"
+    }
+  ]
+}

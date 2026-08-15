@@ -7,7 +7,17 @@ const unpack = require("./unpack");
 const minify = require("./minify");
 const debug = require("debug")("to-userscript:cli:workflow");
 const { getLocale, getLocalizedName } = require("../locales");
-const fetch = require("node-fetch");
+const { isContainedPath, resolveContainedFile } = require("../pathSafety");
+
+function safeFilenameComponent(value, fallback) {
+  const normalized = String(value ?? "")
+    .normalize("NFKD")
+    .replace(/[^a-z0-9._-]+/gi, "-")
+    .replace(/--+/g, "-")
+    .replace(/^[._-]+|[._-]+$/g, "")
+    .slice(0, 96);
+  return normalized || fallback;
+}
 
 async function determineSourceType(source) {
   if (!source || typeof source !== "string") {
@@ -39,7 +49,7 @@ async function determineSourceType(source) {
         return { type: "archive", path: path.resolve(source) };
       } else {
         throw new Error(
-          `Unsupported file type: ${ext}. Supported types: .crx, .xpi, .zip`
+          `Unsupported file type: ${ext}. Supported types: .crx, .xpi, .zip`,
         );
       }
     }
@@ -63,13 +73,14 @@ async function generateOutputPath(config, manifest, localizedName = null) {
   const version = manifest?.version || "1.0.0";
   const target = config.target || "userscript";
 
-  const cleanName = name
-    .replace(/[^a-z0-9]+/gi, "-")
-    .replace(/^-+|-+$/g, "")
-    .toLowerCase();
+  const cleanName = safeFilenameComponent(
+    name,
+    "converted-extension",
+  ).toLowerCase();
+  const cleanVersion = safeFilenameComponent(version, "1.0.0");
 
   const extension = target === "userscript" ? ".user.js" : ".js";
-  const filename = `${cleanName}-${version}${extension}`;
+  const filename = `${cleanName}-${cleanVersion}${extension}`;
 
   return path.resolve(process.cwd(), filename);
 }
@@ -80,7 +91,7 @@ async function checkOutputFile(outputPath, force, isDirectory = false) {
     if (!force) {
       const itemType = isDirectory ? "directory" : "file";
       throw new Error(
-        `Output ${itemType} already exists: ${outputPath}. Use --force to overwrite.`
+        `Output ${itemType} already exists: ${outputPath}. Use --force to overwrite.`,
       );
     }
     const itemType = isDirectory ? "directory" : "file";
@@ -106,7 +117,7 @@ async function createTempDirectory(customTempDir) {
     tmp.dir(tempDirOptions, (err, tmpPath, cleanupCallback) => {
       if (err) {
         reject(
-          new Error(`Failed to create temporary directory: ${err.message}`)
+          new Error(`Failed to create temporary directory: ${err.message}`),
         );
       } else {
         debug("Created temporary directory: %s", tmpPath);
@@ -198,7 +209,8 @@ async function runDownload(config) {
     spinner.stop();
     const downloadedFilePath = await download.downloadFile(
       downloadUrl,
-      outputPath
+      outputPath,
+      { force: config.force },
     );
 
     // Completion
@@ -213,13 +225,13 @@ async function runDownload(config) {
       spinner.start("Extracting extension...");
 
       const { tmpPath, cleanupCallback } = await createTempDirectory(
-        config.tempDir
+        config.tempDir,
       );
       tempCleanup = cleanupCallback;
 
       const unpackedDir = await unpack.unpack(
         downloadedFilePath,
-        path.join(tmpPath, "unpacked")
+        path.join(tmpPath, "unpacked"),
       );
       debug("Unpacked to: %s", unpackedDir);
 
@@ -230,7 +242,7 @@ async function runDownload(config) {
       const manifestResult = await parseManifest(manifestPath, config.locale);
       if (!manifestResult || !manifestResult.parsedManifest) {
         throw new Error(
-          "Failed to parse manifest.json from the downloaded archive."
+          "Failed to parse manifest.json from the downloaded archive.",
         );
       }
       const { parsedManifest } = manifestResult;
@@ -239,20 +251,26 @@ async function runDownload(config) {
       spinner.succeed(`Read manifest for: ${parsedManifest.name} v${version}`);
       spinner.start("Preparing final directory...");
 
-      const cleanName = (parsedManifest.name || "unnamed-extension")
-        .replace(/[^a-z0-9._-]+/gi, "-")
-        .replace(/--+/g, "-")
-        .replace(/^-+|-+$/g, "")
-        .toLowerCase();
+      const cleanName = safeFilenameComponent(
+        parsedManifest.name,
+        "unnamed-extension",
+      ).toLowerCase();
+      const cleanVersion = safeFilenameComponent(version, "1.0.0");
 
-      const finalDirName = `${cleanName}-${version}`;
-      extractedDirPath = path.join(
-        path.dirname(downloadedFilePath),
-        finalDirName
-      );
+      const extractionParent = path.resolve(path.dirname(downloadedFilePath));
+      const finalDirName = `${cleanName}-${cleanVersion}`;
+      extractedDirPath = path.resolve(extractionParent, finalDirName);
+      if (!isContainedPath(extractionParent, extractedDirPath)) {
+        throw new Error(
+          "Generated extraction path escaped its output directory",
+        );
+      }
       debug("Final extraction path: %s", extractedDirPath);
 
       await checkOutputFile(extractedDirPath, config.force, true);
+      if (config.force) {
+        await fs.rm(extractedDirPath, { recursive: true, force: true });
+      }
       await fs.rename(unpackedDir, extractedDirPath);
 
       spinner.succeed(chalk.green("Extraction complete!"));
@@ -276,7 +294,7 @@ async function runDownload(config) {
       } catch (cleanupError) {
         console.warn(
           chalk.yellow("Warning: Failed to clean up temporary files:"),
-          cleanupError.message
+          cleanupError.message,
         );
       }
     }
@@ -286,6 +304,7 @@ async function runDownload(config) {
 async function run(config) {
   const spinner = ora();
   let tempCleanup = null;
+  let tempPath = null;
 
   try {
     debug("Starting conversion with config: %o", config);
@@ -297,9 +316,10 @@ async function run(config) {
 
     // Create temporary directory
     const { tmpPath, cleanupCallback } = await createTempDirectory(
-      config.tempDir
+      config.tempDir,
     );
     tempCleanup = cleanupCallback;
+    tempPath = tmpPath;
 
     let inputDir;
     let downloadedFile = null;
@@ -312,10 +332,10 @@ async function run(config) {
       spinner.text = "Extracting archive...";
       inputDir = await unpack.unpack(
         sourceInfo.path,
-        path.join(tmpPath, "unpacked")
+        path.join(tmpPath, "unpacked"),
       );
       spinner.succeed(
-        `Source: Archive file (${path.basename(sourceInfo.path)})`
+        `Source: Archive file (${path.basename(sourceInfo.path)})`,
       );
     } else if (
       sourceInfo.type === "chrome-store" ||
@@ -328,7 +348,7 @@ async function run(config) {
       const downloadPath = path.join(tmpPath, "download");
       downloadedFile = await download.downloadExtension(
         sourceInfo,
-        downloadPath
+        downloadPath,
       );
 
       debug("Downloaded file: %s", downloadedFile);
@@ -336,27 +356,36 @@ async function run(config) {
 
       inputDir = await unpack.unpack(
         downloadedFile,
-        path.join(tmpPath, "unpacked")
+        path.join(tmpPath, "unpacked"),
       );
       spinner.succeed(
-        `Source: Downloaded from ${sourceInfo.type} (${path.basename(downloadedFile)})`
+        `Source: Downloaded from ${sourceInfo.type} (${path.basename(downloadedFile)})`,
       );
     }
 
-    // Verify manifest exists
+    // Resolve the manifest through the extension root before the preliminary
+    // parse. This rejects directories and symlinks that escape an unpacked
+    // extension instead of allowing fs.readFile() to follow them.
     const manifestPath = path.join(inputDir, "manifest.json");
+    let resolvedManifestPath;
     try {
-      await fs.access(manifestPath);
-    } catch (error) {
-      throw new Error(
-        `No manifest.json found in extracted extension at: ${manifestPath}`
+      resolvedManifestPath = await resolveContainedFile(
+        inputDir,
+        "manifest.json",
       );
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        throw new Error(
+          `No manifest.json found in extracted extension at: ${manifestPath}`,
+        );
+      }
+      throw new Error(`Failed to parse manifest.json: ${error.message}`);
     }
 
     // Read manifest for output path generation
     let manifest;
     try {
-      const manifestContent = await fs.readFile(manifestPath, "utf-8");
+      const manifestContent = await fs.readFile(resolvedManifestPath, "utf-8");
       manifest = JSON.parse(manifestContent);
       debug("Manifest loaded: %s v%s", manifest.name, manifest.version);
     } catch (error) {
@@ -369,12 +398,18 @@ async function run(config) {
     const outputPath = await generateOutputPath(
       config,
       manifest,
-      localizedName
+      localizedName,
     );
     debug("Output path: %s", outputPath);
 
     // Check if output file exists
     await checkOutputFile(outputPath, config.force);
+    if (config.compatibilityReport) {
+      const reportPath = path.resolve(config.compatibilityReport);
+      if (reportPath !== outputPath) {
+        await checkOutputFile(reportPath, config.force);
+      }
+    }
 
     // Convert using existing converter
     spinner.start("Converting extension to userscript...");
@@ -384,6 +419,9 @@ async function run(config) {
       inputDir,
       outputFile: outputPath,
       target: config.target,
+      compatibilityReportFile: config.compatibilityReport,
+      failOnBlocked: config.failOnBlocked,
+      force: config.force,
       locale: config.locale,
       ignoredAssets: config.ignoreAssets,
     };
@@ -409,16 +447,36 @@ async function run(config) {
 
     console.log(
       chalk.blue("📦 Extension:"),
-      chalk.bold(result.extension.name || "Unknown")
+      chalk.bold(result.extension.name || "Unknown"),
     );
     console.log(
       chalk.blue("📋 Version:"),
-      result.extension.version || "Unknown"
+      result.extension.version || "Unknown",
     );
     if (result.extension.description) {
       console.log(chalk.blue("📝 Description:"), result.extension.description);
     }
     console.log(chalk.blue("🎯 Target:"), config.target);
+    if (config.target === "userscript") {
+      console.log(chalk.blue("🧩 Profile:"), result.profile);
+      const viability = result.compatibility?.viability || "not analyzed";
+      const color =
+        viability === "compatible"
+          ? chalk.green
+          : viability === "degraded"
+            ? chalk.yellow
+            : chalk.red;
+      console.log(chalk.blue("🔎 Compatibility:"), color(viability));
+      for (const warning of result.warnings || []) {
+        console.log(chalk.yellow("  ⚠"), warning);
+      }
+      if (result.compatibilityReportFile) {
+        console.log(
+          chalk.blue("📑 Compatibility report:"),
+          result.compatibilityReportFile,
+        );
+      }
+    }
     if (config.locale) {
       console.log(chalk.blue("🌐 Locale:"), config.locale);
     }
@@ -429,7 +487,7 @@ async function run(config) {
       console.log(chalk.blue("🗜️  Minified:"), "Yes");
     }
 
-    return { success: true, outputFile: outputPath };
+    return { ...result, outputFile: outputPath };
   } catch (error) {
     spinner.fail(chalk.red("Conversion failed"));
     debug("Conversion error: %o", error);
@@ -443,19 +501,24 @@ async function run(config) {
       } catch (cleanupError) {
         console.warn(
           chalk.yellow("Warning: Failed to clean up temporary files:"),
-          cleanupError.message
+          cleanupError.message,
         );
       }
     } else if (config.keepTemp && tempCleanup) {
       console.log(
         chalk.yellow("Temporary files preserved for debugging:"),
-        tempCleanup.path
+        tempPath,
       );
     }
   }
 }
 
-module.exports = { run, runDownload };
+module.exports = {
+  run,
+  runDownload,
+  generateOutputPath,
+  safeFilenameComponent,
+};
 
 /**
  * Format bytes as human-readable text.

@@ -1,5 +1,6 @@
 const fs = require("fs").promises;
 const debug = require("debug")("to-userscript:cli:minify");
+const { writeFileAtomic } = require("../atomicWrite");
 
 let terser = null;
 try {
@@ -18,99 +19,86 @@ try {
 async function terserMinify(code) {
   debug("Applying terser minification");
 
-  try {
-    const result = await terser.minify(code, {
-      compress: {
-        dead_code: true,
-        drop_debugger: true,
-        conditionals: true,
-        evaluate: true,
-        booleans: true,
-        loops: true,
-        unused: true,
-        hoist_funs: true,
-        keep_fargs: false,
-        hoist_vars: false,
-        if_return: true,
-        join_vars: true,
-        side_effects: false,
-        warnings: false,
-        global_defs: {},
-      },
-      mangle: {
-        toplevel: false,
-        keep_fnames: false,
-        reserved: ["GM_", "GM", "unsafeWindow", "cloneInto", "exportFunction"],
-      },
-      format: {
-        comments: function (node, comment) {
-          // Keep @license, @preserve, and important comments
-          const text = comment.value;
-          return /@license|@preserve|@grant|@match|@include|@exclude|@name|@namespace|@version|@description|@author|@homepage|@homepageURL|@website|@source|@icon|@iconURL|@defaulticon|@icon64|@icon64URL|@run-at|@noframes|@unwrap|@connect|@require|@resource|@supportURL|@updateURL|@downloadURL|@contributionURL|@contributionAmount|@compatible|@incompatible/.test(
-            text
-          );
-        },
-        beautify: false,
-        preamble: "",
-      },
-      sourceMap: false,
-      toplevel: false,
-      parse: {},
-      rename: {},
-    });
-
-    if (result.error) {
-      throw new Error(`Terser error: ${result.error}`);
-    }
-
-    return result.code;
-  } catch (error) {
-    debug(
-      "Terser minification failed, falling back to simple: %s",
-      error.message
-    );
-    return code;
+  if (!terser) {
+    throw new Error("Terser is required for --minify but is not installed");
   }
+
+  const result = await terser.minify(code, {
+    compress: {
+      dead_code: true,
+      drop_debugger: true,
+      conditionals: true,
+      evaluate: true,
+      booleans: true,
+      loops: true,
+      unused: true,
+      hoist_funs: true,
+      keep_fargs: false,
+      hoist_vars: false,
+      if_return: true,
+      join_vars: true,
+      side_effects: false,
+      warnings: false,
+      global_defs: {},
+    },
+    mangle: {
+      toplevel: false,
+      keep_fnames: false,
+      reserved: ["GM_", "GM", "unsafeWindow", "cloneInto", "exportFunction"],
+    },
+    format: {
+      comments: function (node, comment) {
+        // Keep @license, @preserve, and important comments
+        const text = comment.value;
+        return /@license|@preserve|@grant|@match|@include|@exclude|@name|@namespace|@version|@description|@author|@homepage|@homepageURL|@website|@source|@icon|@iconURL|@defaulticon|@icon64|@icon64URL|@run-at|@noframes|@unwrap|@connect|@require|@resource|@supportURL|@updateURL|@downloadURL|@contributionURL|@contributionAmount|@compatible|@incompatible/.test(
+          text,
+        );
+      },
+      beautify: false,
+      preamble: "",
+    },
+    sourceMap: false,
+    toplevel: false,
+    parse: {},
+    rename: {},
+  });
+
+  if (result.error) throw new Error(`Terser error: ${result.error}`);
+  if (typeof result.code !== "string" || result.code.length === 0) {
+    throw new Error("Terser did not produce JavaScript output");
+  }
+
+  return result.code;
 }
 
 async function prettierBeautify(code) {
   debug("Applying prettier beautification");
 
   if (!prettier) {
-    debug("Prettier is not available, skipping beautification.");
-    return code;
+    throw new Error("Prettier is required for --beautify but is not installed");
   }
 
-  try {
-    const result = await prettier.format(code, {
-      parser: "babel",
-      printWidth: 100,
-      tabWidth: 2,
-      useTabs: false,
-      semi: true,
-      singleQuote: false,
-      quoteProps: "as-needed",
-      jsxSingleQuote: false,
-      trailingComma: "es5",
-      bracketSpacing: true,
-      jsxBracketSameLine: false,
-      arrowParens: "always",
-      requirePragma: false,
-      insertPragma: false,
-      proseWrap: "preserve",
-      htmlWhitespaceSensitivity: "css",
-      vueIndentScriptAndStyle: false,
-      endOfLine: "lf",
-      embeddedLanguageFormatting: "auto",
-    });
-    return result;
-  } catch (error) {
-    debug(
-      "Prettier beautification failed, falling back to original code: %s",
-      error.message
-    );
-    return code;
-  }
+  return prettier.format(code, {
+    parser: "babel",
+    printWidth: 100,
+    tabWidth: 2,
+    useTabs: false,
+    semi: true,
+    singleQuote: false,
+    quoteProps: "as-needed",
+    jsxSingleQuote: false,
+    trailingComma: "es5",
+    bracketSpacing: true,
+    jsxBracketSameLine: false,
+    arrowParens: "always",
+    requirePragma: false,
+    insertPragma: false,
+    proseWrap: "preserve",
+    htmlWhitespaceSensitivity: "css",
+    vueIndentScriptAndStyle: false,
+    endOfLine: "lf",
+    embeddedLanguageFormatting: "auto",
+  });
 }
 
 async function minifyScript(filePath) {
@@ -123,7 +111,7 @@ async function minifyScript(filePath) {
 
     // Extract userscript metadata block
     const metadataMatch = content.match(
-      /(^\/\/\s*==UserScript==[\s\S]*?\/\/\s*==\/UserScript==)/m
+      /(^\/\/\s*==UserScript==[\s\S]*?\/\/\s*==\/UserScript==)/m,
     );
 
     let metadataBlock = "";
@@ -146,8 +134,10 @@ async function minifyScript(filePath) {
       ? `${metadataBlock}\n\n${minifiedCode}`
       : minifiedCode;
 
-    // Write back to file
-    await fs.writeFile(filePath, finalContent, "utf-8");
+    await writeFileAtomic(filePath, finalContent, {
+      encoding: "utf8",
+      force: true,
+    });
 
     const reduction = content.length - finalContent.length;
     const reductionPercent = Math.round((reduction / content.length) * 100);
@@ -157,7 +147,7 @@ async function minifyScript(filePath) {
       content.length,
       finalContent.length,
       reduction,
-      reductionPercent
+      reductionPercent,
     );
 
     return {
@@ -181,7 +171,7 @@ async function beautifyScript(filePath) {
     debug("Original file size: %d bytes", content.length);
 
     const metadataMatch = content.match(
-      /(^\/\/\s*==UserScript==[\s\S]*?\/\/\s*==\/UserScript==)/m
+      /(^\/\/\s*==UserScript==[\s\S]*?\/\/\s*==\/UserScript==)/m,
     );
 
     let metadataBlock = "";
@@ -202,7 +192,10 @@ async function beautifyScript(filePath) {
       ? `${metadataBlock}\n\n${beautifiedCode}`
       : beautifiedCode;
 
-    await fs.writeFile(filePath, finalContent, "utf-8");
+    await writeFileAtomic(filePath, finalContent, {
+      encoding: "utf8",
+      force: true,
+    });
 
     const expansion = finalContent.length - content.length;
     const expansionPercent = Math.round((expansion / content.length) * 100);
@@ -212,7 +205,7 @@ async function beautifyScript(filePath) {
       content.length,
       finalContent.length,
       expansion,
-      expansionPercent
+      expansionPercent,
     );
 
     return {

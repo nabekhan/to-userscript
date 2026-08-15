@@ -6,7 +6,11 @@ This document provides a detailed overview of the architecture for the `to-users
 
 ## 1. High-Level Overview
 
-The `to-userscript` project is a Node.js command-line tool designed to convert a standard WebExtension into a single, self-contained userscript (`.user.js`) or a vanilla JavaScript file. Its primary goal is to emulate the WebExtension environment (APIs, resources, execution lifecycle) within the constraints of a userscript engine like Tampermonkey or Greasemonkey.
+The `to-userscript` project converts a standard WebExtension into a single,
+self-contained userscript (`.user.js`) for Quoid Userscripts. The legacy CLI
+also retains a vanilla JavaScript output. Its primary goal is to reproduce the
+safe subset of WebExtension behavior that Quoid and Safari can actually host,
+while reporting narrower or unavailable capabilities.
 
 The tool achieves this by:
 
@@ -27,10 +31,18 @@ The most critical part of the polyfill is the abstraction layer. It provides a c
 
 - **Interface**: `_storageSet`, `_storageGet`, `_fetch`, `_openTab`, etc.
 - **Implementations**:
-  - **`userscript` target**: Maps to functions (`GM_setValue`, `GM_xmlhttpRequest`, etc.). This is defined in `templates/abstractionLayer.userscript.template.js`.
+  - **`userscript` target**: Maps to Quoid's modern Promise-based methods
+    (`GM.setValue`, `GM.getValue`, `GM.xmlHttpRequest`, `GM.openInTab`, etc.).
+    Legacy synchronous value APIs are not treated as aliases. This is defined
+    in `templates/abstractionLayer.userscript.template.js`.
   - **`vanilla` target**: Maps to browser-native APIs like IndexedDB for storage and `fetch`. This is defined in `templates/abstractionLayer.vanilla.template.js`.
-  - **`postmessage` target**: For code running inside an `iframe` (like an options or popup page). It forwards all API calls to the parent window via `postMessage`. This is defined in `templates/abstractionLayer.postmessage.template.js`.
-  - **`handle_postmessage`**: The counterpart to the above, it runs in the main userscript context to listen for and handle API requests from iframes.
+  - **`postmessage` target**: For code running inside a sandboxed iframe (like
+    an options or popup page). After a source-validated bootstrap handshake, it
+    forwards API calls over a private transferred `MessagePort`. This is
+    defined in `templates/abstractionLayer.postmessage.template.js`.
+  - **`handle_postmessage`**: The privileged counterpart in the main
+    userscript context. It accepts only the expected child and private port,
+    validates requests, and returns serializable results.
 
 This design decouples the WebExtension API polyfill from the underlying execution environment, making the system extensible.
 
@@ -69,16 +81,23 @@ The generated userscript doesn't just dump all the code into the page. It follow
 
 ### 2.5. Inter-Context Communication (Message Bus)
 
-Since UI pages (options, popup) are rendered in sandboxed `iframe`s, a message bus is required to emulate `chrome.runtime.sendMessage` and other cross-context communication.
+Since UI pages (options, popup) are rendered in sandboxed `iframe`s, a message
+bus is required to emulate `chrome.runtime.sendMessage` and other cross-context
+communication.
 
 - **Source**: `templates/messaging.template.js`
-- **Mechanism**: It uses `window.postMessage` to send events between the main userscript context and any iframe contexts.
+- **Mechanism**: The parent performs a source-gated bootstrap and transfers one
+  `MessageChannel` endpoint to the sandboxed child. Privileged payloads then
+  stay on that private port; they are not broadcast through the host page's
+  `message` listeners.
 - **`createEventBus`**: Sets up the low-level `on`/`emit` listeners.
 - **`createRuntime`**: Builds a `chrome.runtime`-like object on top of the event bus, handling request/response logic for `sendMessage`.
 
 ## 3. Architectural Flow & Module Breakdown
 
-The project has two main workflows, driven by the CLI commands `convert` and `download`.
+The Node CLI exposes two command workflows, `convert` and `download`. The
+separate in-browser conversion workflow is documented in
+[`browser-ui.md`](browser-ui.md).
 
 ### 3.1. `convert` Workflow
 
@@ -90,7 +109,7 @@ This is the primary workflow for converting an extension.
 2.  **Preparation (Download/Unpack)**:
     - If the source is a URL (e.g., Chrome/Firefox store), `cli/download.js` is used to fetch the extension archive. It contains specific logic (`getCrxUrl`, `getFirefoxAddonUrl`) to find the direct download link.
     - If the source is an archive, `cli/unpack.js` is used to extract its contents into a temporary directory. It can handle `.zip`, `.xpi`, and CRXv2/v3 formats.
-3.  **Core Conversion (`convert.js -> convertExtension()`)**: This is the pure, library-level conversion function.
+3.  **Core Conversion (`convert.js -> convertExtension()`)**: This is the CLI-independent library entry point; it reads extension files and atomically writes the requested artifact/report.
     - **Manifest Parsing (`manifestParser.js`)**: Reads `manifest.json`, applies localization from `_locales` using `locales.js`, and normalizes the structure.
     - **Resource Processing (`resourceProcessor.js`)**: Reads all JS and CSS files listed in `content_scripts` and `background` into memory maps, keyed by their relative paths.
     - **Output Building (`outputBuilder.js`)**: This is the assembler. It orchestrates the creation of the final script.
@@ -135,9 +154,13 @@ These files are not executed by the tool itself; they are the source code for th
 
 - `orchestration.template.js`: The main runtime logic of the final script. It contains the logic to check URL matches, trigger phased execution, and handle UI (popup/options modals).
 - `polyfill.template.js`: The core `chrome.*` API polyfill.
-- `abstractionLayer.*.template.js`: The different backends for the polyfill (Greasemonkey, Vanilla JS, PostMessage).
-- `messaging.template.js`: The `postMessage`-based event bus for communication between the main script and iframes.
-- `trustedTypes.template.js`: A small script injected via `@require` to bypass Trusted Types security policies on some websites.
+- `abstractionLayer.*.template.js`: The Quoid userscript, legacy vanilla, and
+  sandboxed-page message backends for the polyfill.
+- `messaging.template.js`: The event bus for content, pseudo-background, and
+  sandboxed UI contexts. Sandboxed UI traffic uses a private transferred port.
+- `trustedTypes.template.js`: A retained upstream template that is not included
+  in Quoid output. Generated artifacts do not install or replace a host page's
+  default Trusted Types policy.
 
 ## 4. The Generated Userscript Architecture
 
@@ -149,7 +172,9 @@ The final output file has its own internal architecture, composed from the templ
 // ==/UserScript==
 
 (function() { // IIFE for scope isolation
-    'use strict';
+    // The wrapper stays non-strict because classic-script approximation uses
+    // `with` over the isolated extension proxy. Source-file strict semantics
+    // are reported as partial rather than silently claimed as equivalent.
 
     // 1. UNIFIED POLYFILL is defined here
     //    - messaging.template.js -> createEventBus, createRuntime
@@ -157,9 +182,9 @@ The final output file has its own internal architecture, composed from the templ
     //    - assetsGenerator code -> EXTENSION_ASSETS_MAP, _createAssetUrl
     //    - polyfill.template.js -> buildPolyfill() which creates chrome.*
 
-    // 2. BACKGROUND SCRIPT ENVIRONMENT is defined and executed
-    //    - Runs all background scripts inside the polyfill's scope.
-    //    - This happens immediately on script start.
+    // 2. PAGE-LIFETIME PSEUDO-BACKGROUND is defined and executed
+    //    - Runs background scripts in a top-frame polyfill scope.
+    //    - It cannot outlive the matching browser page.
 
     // 3. ORCHESTRATION LOGIC is defined and executed
     //    - Checks if location.href matches a content_script pattern.
@@ -169,7 +194,7 @@ The final output file has its own internal architecture, composed from the templ
     //          - document-start
     //          - document-end
     //          - document-idle
-    //    - Registers GM_registerMenuCommand for options/popup pages.
+    //    - Registers an in-page fallback command control for options/popup pages.
     //    - Options/Popup pages are rendered in a modal with an iframe.
     //    - The iframe's content is populated with the inlined HTML and
     //      a specialized 'postmessage' version of the polyfill.

@@ -1,0 +1,145 @@
+{
+  "schemaVersion": 1,
+  "apps": [
+    {
+      "id": "simple-fixture",
+      "name": "Simple corpus fixture",
+      "sizeClass": "simple",
+      "kind": "local",
+      "extensionRoot": "tests/corpus/fixtures/simple-extension",
+      "provenance": {
+        "version": "1.0.0",
+        "revision": "repository fixture",
+        "license": "ISC"
+      }
+    },
+    {
+      "id": "web-search-navigator",
+      "name": "Web Search Navigator",
+      "sizeClass": "medium",
+      "kind": "source-zip",
+      "extensionSubdir": "web-search-navigator-ca5fea61533edce9b9fd0afeb15aeb59774785ea/src",
+      "provenance": {
+        "repository": "https://github.com/infokiller/web-search-navigator",
+        "version": "0.5.2",
+        "commit": "ca5fea61533edce9b9fd0afeb15aeb59774785ea",
+        "license": "MIT",
+        "artifact": "GitHub source archive"
+      },
+      "archive": {
+        "url": "https://codeload.github.com/infokiller/web-search-navigator/zip/ca5fea61533edce9b9fd0afeb15aeb59774785ea",
+        "fileName": "source-ca5fea61533edce9b9fd0afeb15aeb59774785ea.zip",
+        "sha256": "0403769b67b76504c0008caec575bf384ee9dc0765a0b309a93bcdc2e8c87e89"
+      },
+      "copies": [
+        {
+          "from": "web-search-navigator-ca5fea61533edce9b9fd0afeb15aeb59774785ea/vendor/webext-dynamic-content-scripts.js",
+          "to": "web-search-navigator-ca5fea61533edce9b9fd0afeb15aeb59774785ea/src/webext-dynamic-content-scripts.js"
+        }
+      ],
+      "dependencies": [
+        {
+          "name": "mousetrap@1.6.5",
+          "url": "https://unpkg.com/mousetrap@1.6.5/mousetrap.js",
+          "fileName": "mousetrap-1.6.5.js",
+          "sha256": "9709ef7b978267edc5b32aa440cdd2aa58f1274404c6597649729075f67b5fa8",
+          "to": "web-search-navigator-ca5fea61533edce9b9fd0afeb15aeb59774785ea/src/mousetrap.js"
+        },
+        {
+          "name": "mousetrap-global-bind@1.6.5",
+          "url": "https://unpkg.com/mousetrap@1.6.5/plugins/global-bind/mousetrap-global-bind.js",
+          "fileName": "mousetrap-global-bind-1.6.5.js",
+          "sha256": "ef97299d07315bb6c91850e368cb7d5be681010fe0d0d3fcad1d180ab436ca02",
+          "to": "web-search-navigator-ca5fea61533edce9b9fd0afeb15aeb59774785ea/src/mousetrap-global-bind.js"
+        },
+        {
+          "name": "webextension-polyfill@0.10.0",
+          "url": "https://unpkg.com/webextension-polyfill@0.10.0/dist/browser-polyfill.js",
+          "fileName": "webextension-polyfill-0.10.0.js",
+          "sha256": "6f0cf1ba93c1a1fa2048b17adbb3803f459e2648f0e174c35422af5650ce059a",
+          "to": "web-search-navigator-ca5fea61533edce9b9fd0afeb15aeb59774785ea/src/browser-polyfill.js"
+        }
+      ]
+    },
+    {
+      "id": "reddit-enhancement-suite",
+      "name": "Reddit Enhancement Suite",
+      "sizeClass": "large",
+      "kind": "built-zip",
+      "extensionSubdir": ".",
+      "provenance": {
+        "repository": "https://github.com/honestbleeps/Reddit-Enhancement-Suite",
+        "version": "5.24.10",
+        "tag": "v5.24.10",
+        "commit": "3ee047386f64f0d387d77b5ed71e7bcc550acd20",
+        "license": "GPL-3.0",
+        "artifact": "official chrome.zip release asset"
+      },
+      "archive": {
+        "url": "https://github.com/honestbleeps/Reddit-Enhancement-Suite/releases/download/v5.24.10/chrome.zip",
+        "fileName": "chrome-v5.24.10.zip",
+        "sha256": "6625b33b14c10486caacb2d08c52a7bb1e310d2067343256af3268d8d918aaf8"
+      }
+    },
+    {
+      "id": "ublock-origin",
+      "name": "uBlock Origin",
+      "sizeClass": "large",
+      "kind": "built-zip",
+      "extensionSubdir": "uBlock0.chromium",
+      "provenance": {
+        "repository": "https://github.com/gorhill/uBlock",
+        "version": "1.73.0",
+        "tag": "1.73.0",
+        "commit": "ac55a03f7dbeb673b8b3daf46cb0d154b17c6b85",
+        "license": "GPL-3.0",
+        "artifact": "official Chromium release asset"
+      },
+      "archive": {
+        "url": "https://github.com/gorhill/uBlock/releases/download/1.73.0/uBlock0_1.73.0.chromium.zip",
+        "fileName": "uBlock0_1.73.0.chromium.zip",
+        "sha256": "22c62bc0f35ed0c5e95d1fc831a829af199c7ca6fdb4f841be034c25719ce911"
+      }
+    },
+    {
+      "id": "dark-reader",
+      "name": "Dark Reader",
+      "sizeClass": "large",
+      "kind": "built-zip",
+      "extensionSubdir": ".",
+      "provenance": {
+        "repository": "https://github.com/darkreader/darkreader",
+        "version": "4.9.129",
+        "tag": "v4.9.129",
+        "commit": "c2a707302a39b8047543712e9c582bac07835d34",
+        "license": "MIT",
+        "artifact": "official Chrome MV3 release asset"
+      },
+      "archive": {
+        "url": "https://github.com/darkreader/darkreader/releases/download/v4.9.129/darkreader-chrome-mv3.zip",
+        "fileName": "darkreader-chrome-mv3-v4.9.129.zip",
+        "sha256": "20e7993eee8015f7db18748eea366616dfd05ec477efb7be6ae52d2b221b0a64"
+      }
+    },
+    {
+      "id": "json-formatter",
+      "name": "JSON Formatter",
+      "sizeClass": "medium",
+      "kind": "built-zip",
+      "extensionSubdir": ".",
+      "provenance": {
+        "repository": "https://github.com/arnav-kr/json-formatter",
+        "version": "2.2.0",
+        "tag": "v2.2.0",
+        "commit": "6168195f0743a27800e613c029061aadd7508391",
+        "license": "MIT",
+        "artifact": "official extension.zip release asset"
+      },
+      "archive": {
+        "url": "https://github.com/arnav-kr/json-formatter/releases/download/v2.2.0/extension.zip",
+        "fileName": "json-formatter-v2.2.0.zip",
+        "sha256": "54bf1e1aa6491a8c98f2f4c936227086917e1a23579e191299bbc926fdf09cd1"
+      }
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "Behavioral fixture extension",
+  "version": "1.0.0",
+  "permissions": ["storage"],
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://127.0.0.1/match*",
+        "http://127.0.0.1/storage*",
+        "http://127.0.0.1/csp*"
+      ],
+      "css": ["fixture.css"],
+      "js": ["start.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "http://127.0.0.1/match*",
+        "http://127.0.0.1/storage*",
+        "http://127.0.0.1/csp*"
+      ],
+      "js": ["end.js"],
+      "run_at": "document_end"
+    },
+    {
+      "matches": [
+        "http://127.0.0.1/match*",
+        "http://127.0.0.1/storage*",
+        "http://127.0.0.1/csp*"
+      ],
+      "js": ["idle.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

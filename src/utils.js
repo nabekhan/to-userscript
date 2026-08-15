@@ -1,4 +1,3 @@
-const { readdirSync, readFileSync } = require("fs");
 const path = require("path");
 const debug = require("debug")("to-userscript:utils");
 
@@ -8,66 +7,141 @@ const debug = require("debug")("to-userscript:utils");
  * @returns {string} The escaped string.
  */
 function escapeRegex(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\\\$&");
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /**
- * Converts a WebExtension match pattern string to a RegExp pattern string.
- * Handles schemes (*, http, https, file, ftp), host (*, *.domain, specific), and path (/*).
+ * Converts a WebExtension match pattern to a regular-expression source.
+ *
+ * The returned expression is deliberately self-contained: this function is
+ * stringified and embedded in generated userscripts by outputBuilder. A URL's
+ * path and query are matched together, while its fragment is ignored, as the
+ * WebExtension match-pattern rules require.
+ *
  * @param {string} pattern The match pattern string.
- * @returns {string} A string representation of the RegExp pattern, suitable for new RegExp().
- *                   Needs double escaping for embedding in generated code strings.
+ * @returns {string} A RegExp source string. Invalid patterns match nothing.
  */
 function convertMatchPatternToRegExpString(pattern) {
-  function escapeRegex(s) {
-    return s.replace(/[.*+?^${}()|[\]\\]/g, "\\\\$&");
+  const NEVER_MATCH = "(?!)";
+
+  const escapeLiteral = (value) =>
+    value.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+
+  // Schemes and hosts are case-insensitive, but paths are not. Encoding the
+  // insensitive portions avoids making the entire RegExp case-insensitive.
+  const escapeCaseInsensitiveLiteral = (value) =>
+    Array.from(value, (character) => {
+      if (/[a-z]/i.test(character)) {
+        return `[${character.toLowerCase()}${character.toUpperCase()}]`;
+      }
+      return escapeLiteral(character);
+    }).join("");
+
+  const schemeSource = (scheme) => escapeCaseInsensitiveLiteral(scheme);
+
+  if (pattern === "<all_urls>") {
+    const networkSchemes = ["http", "https", "ws", "wss", "ftp"]
+      .map(schemeSource)
+      .join("|");
+    const fileScheme = schemeSource("file");
+    const dataScheme = schemeSource("data");
+
+    return `^(?:(?:${networkSchemes}):\\/\\/[^#\\r\\n]*|${fileScheme}:\\/\\/[^#\\r\\n]*|${dataScheme}:[^#\\r\\n]*)(?:#.*)?$`;
   }
 
-  if (typeof pattern !== "string" || !pattern) {
-    return "$."; // Matches nothing
+  if (typeof pattern !== "string" || pattern.length === 0) {
+    return NEVER_MATCH;
   }
 
-  const schemeMatch = pattern.match(/^(\*|https?|file|ftp):\/\//);
-  if (!schemeMatch) return "$."; // Invalid pattern
-  const scheme = schemeMatch[1];
-  pattern = pattern.substring(schemeMatch[0].length);
-  const schemeRegex = scheme === "*" ? "https?|file|ftp" : scheme;
+  const patternMatch = /^(\*|https?|wss?|ftp|file):\/\/(.*)$/i.exec(pattern);
+  if (!patternMatch) return NEVER_MATCH;
 
-  const hostMatch = pattern.match(/^([^\/]+)/);
-  if (!hostMatch) return "$."; // Invalid pattern
-  const host = hostMatch[1];
-  pattern = pattern.substring(host.length); // Remainder is path
+  const scheme = patternMatch[1].toLowerCase();
+  const remainder = patternMatch[2];
+  const pathStart = remainder.indexOf("/");
+  if (pathStart < 0) return NEVER_MATCH;
+
+  let host = remainder.slice(0, pathStart);
+  const pathPattern = remainder.slice(pathStart);
+
+  if (
+    (!host && scheme !== "file") ||
+    pathPattern.includes("#") ||
+    /[\u0000-\u001f\u007f]/.test(pattern)
+  ) {
+    return NEVER_MATCH;
+  }
+
+  let port = null;
+  if (host.startsWith("[")) {
+    const closingBracket = host.indexOf("]");
+    if (closingBracket < 0) return NEVER_MATCH;
+
+    const portPart = host.slice(closingBracket + 1);
+    if (portPart && !portPart.startsWith(":")) return NEVER_MATCH;
+    port = portPart ? portPart.slice(1) : null;
+    host = host.slice(0, closingBracket + 1);
+  } else {
+    const firstColon = host.indexOf(":");
+    if (firstColon >= 0) {
+      // An unbracketed host can contain only the single colon introducing a
+      // port. IPv6 hosts must use their URL form, such as [::1].
+      if (firstColon !== host.lastIndexOf(":")) return NEVER_MATCH;
+      port = host.slice(firstColon + 1);
+      host = host.slice(0, firstColon);
+    }
+  }
+
+  if (port !== null) {
+    if (scheme === "file" || !/^(?:\*|\d{1,5})$/.test(port)) {
+      return NEVER_MATCH;
+    }
+    if (port !== "*" && Number(port) > 65535) return NEVER_MATCH;
+  }
+
+  if (!host && scheme !== "file") return NEVER_MATCH;
+  if (/[@/?#\s]/.test(host)) return NEVER_MATCH;
 
   let hostRegex;
-  if (host === "*") {
-    hostRegex = "[^/]+"; // Matches any sequence of non-slash characters
+  if (!host) {
+    hostRegex = "";
+  } else if (host === "*") {
+    if (scheme === "file") return NEVER_MATCH;
+    hostRegex = "(?:\\[[^\\]/?#]+\\]|[^\\s/:?#]+)";
   } else if (host.startsWith("*.")) {
-    // Match any subdomain or the main domain
-    hostRegex = "(?:[^\\/]+\\.)?" + escapeRegex(host.substring(2));
+    if (scheme === "file") return NEVER_MATCH;
+    const suffix = host.slice(2);
+    if (!suffix || suffix.includes("*")) return NEVER_MATCH;
+    hostRegex = "(?:[^\\s./:#]+\\.)*" + escapeCaseInsensitiveLiteral(suffix);
   } else {
-    hostRegex = escapeRegex(host); // Exact host match
+    if (host.includes("*")) return NEVER_MATCH;
+    if (host.startsWith("[") && !/^\[[0-9a-f:.]+\]$/i.test(host)) {
+      return NEVER_MATCH;
+    }
+    hostRegex = escapeCaseInsensitiveLiteral(host);
   }
 
-  let pathRegex = pattern;
-  if (!pathRegex.startsWith("/")) {
-    pathRegex = "/" + pathRegex; // Ensure path starts with /
-  }
-  // Convert glob (*) to regex (.*) and escape other special chars
-  pathRegex = pathRegex.split("*").map(escapeRegex).join(".*");
+  const portRegex =
+    scheme === "file"
+      ? ""
+      : port === null || port === "*"
+        ? "(?::\\d+)?"
+        : `:${port}`;
 
-  // Ensure the pattern covers the entire path segment correctly
-  if (pathRegex === "/.*") {
-    // Equivalent to /* in manifest, matches the root and anything after
-    pathRegex = "(?:/.*)?";
-  } else {
-    // Match the specific path and optionally query/hash or end of string
-    pathRegex = pathRegex + "(?:[?#]|$)";
-  }
+  // WebExtension path wildcards include the query string, but cannot consume
+  // a fragment. The fragment suffix is accepted separately and ignored.
+  const pathRegex = pathPattern
+    .split("*")
+    .map(escapeLiteral)
+    .join("[^#\\r\\n]*");
 
-  // Combine and return the pattern string
-  // Needs double escaping for direct embedding in generated JS strings
-  const finalRegexString = `^${schemeRegex}:\\/\\/${hostRegex}${pathRegex}`;
-  return finalRegexString;
+  const matchedSchemes =
+    scheme === "*"
+      ? `(?:${schemeSource("http")}|${schemeSource("https")})`
+      : schemeSource(scheme);
+  const credentialsRegex = scheme === "file" ? "" : "(?:[^/?#@]*@)?";
+
+  return `^${matchedSchemes}:\\/\\/${credentialsRegex}${hostRegex}${portRegex}${pathRegex}(?:#.*)?$`;
 }
 
 /**
@@ -76,21 +150,11 @@ function convertMatchPatternToRegExpString(pattern) {
  * @returns {RegExp} The corresponding regular expression.
  */
 function convertMatchPatternToRegExp(pattern) {
-  if (pattern === "<all_urls>") {
-    return new RegExp(".*");
-  }
   try {
-    const singleEscapedPattern = convertMatchPatternToRegExpString(
-      pattern
-    ).replace(/\\\\/g, "\\");
-    return new RegExp(singleEscapedPattern);
-  } catch (error) {
-    debug(
-      "Error converting match pattern to RegExp: %s, Error: %s",
-      pattern,
-      error.message
-    );
-    return new RegExp("$."); // Matches nothing on error
+    return new RegExp(convertMatchPatternToRegExpString(pattern));
+  } catch {
+    // Keep malformed extension metadata from broadening script execution.
+    return new RegExp("(?!)");
   }
 }
 
@@ -103,17 +167,6 @@ function convertMatchPatternToRegExp(pattern) {
 function normalizePath(filePath) {
   return path.normalize(filePath).replace(/\\/g, "/");
 }
-
-const scriptBlacklist = {
-  "browser-polyfill.js": "",
-  "web-ext-polyfill.js": "",
-  ...Object.fromEntries(
-    readdirSync(path.join(__dirname, "patches")).map((file) => [
-      file,
-      readFileSync(path.join(__dirname, "patches", file), "utf8"),
-    ])
-  ),
-};
 
 /**
  * Simple glob pattern matcher for web_accessible_resources
@@ -267,7 +320,6 @@ module.exports = {
   convertMatchPatternToRegExp,
   normalizePath,
   escapeRegex,
-  scriptBlacklist,
   matchGlobPattern,
   isWebAccessibleResource,
   replaceComments,

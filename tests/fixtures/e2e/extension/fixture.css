@@ -1,0 +1,4 @@
+.fixture-css-target {
+  --fixture-css-injected: yes;
+  color: rgb(12, 34, 56) !important;
+}

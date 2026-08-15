@@ -2,3 +2,8 @@ extensions
 node_modules
 .DS_Store
 *.user.js
+test-results/
+tests/corpus/.cache/
+tests/tampermonkey/.cache/
+tests/safari/.cache/
+dist/

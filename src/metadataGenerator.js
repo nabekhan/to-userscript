@@ -1,25 +1,50 @@
-const fs = require("fs");
-const path = require("path");
 const debug = require("debug")("to-userscript:metadata");
 const { getIcon } = require("./getIcon");
-const { minify_sync } = require("terser");
+const { getManagerProfile } = require("./managerProfiles");
+
+function sanitizeMetadataValue(value, fallback = "") {
+  const normalized = String(value ?? fallback).replace(
+    /[\r\n\u2028\u2029]+/g,
+    " ",
+  );
+  return normalized.trim() || fallback;
+}
+
+function permissionToConnect(permission) {
+  if (permission === "<all_urls>") return "*";
+  const match = String(permission).match(
+    /^(?:\*|https?|wss?|ftp):\/\/([^/]+)\//i,
+  );
+  return match ? match[1] : null;
+}
 
 function generateMetadata(
   parsedManifest,
   requiredGmGrants = [],
   extensionRoot = null,
+  managerProfile = "quoid",
 ) {
   const { name, version, description, content_scripts, _id } = parsedManifest;
+  const profile = getManagerProfile(managerProfile);
 
   const lines = ["// ==UserScript=="];
-  lines.push(`// @name        ${name || "Converted Extension"}`);
-  lines.push(`// @version     ${version || "1.0.0"}`);
+  lines.push(
+    `// @name        ${sanitizeMetadataValue(name, "Converted Extension")}`,
+  );
+  lines.push(`// @version     ${sanitizeMetadataValue(version, "1.0.0")}`);
   if (description) {
-    lines.push(`// @description ${description}`);
+    lines.push(`// @description ${sanitizeMetadataValue(description)}`);
   }
-  // Simple namespace generation, improve later
-  lines.push(`// @namespace   ${_id}`);
-  lines.push(`// @author      Converter Script`); // Placeholder
+  if (parsedManifest.author) {
+    lines.push(
+      `// @author      ${sanitizeMetadataValue(parsedManifest.author)}`,
+    );
+  }
+  if (profile.emitsNamespace) {
+    lines.push(
+      `// @namespace   to-userscript/${sanitizeMetadataValue(_id, "converted-extension")}`,
+    );
+  }
 
   const matches = new Set();
   const MATCH_REPLACEMENTS = {
@@ -40,13 +65,39 @@ function generateMetadata(
     );
     lines.push("// @match       *://*/*");
   } else {
-    matches.forEach((match) => lines.push(`// @match       ${match}`));
+    matches.forEach((match) =>
+      lines.push(`// @match       ${sanitizeMetadataValue(match)}`),
+    );
   }
-
+  // Do not aggregate manifest exclude_matches into userscript metadata. Those
+  // exclusions belong to individual registrations; a global @exclude-match
+  // can suppress another registration that intentionally includes the URL.
+  // The generated runtime applies each registration's exclusions exactly.
   if (requiredGmGrants.length > 0) {
-    requiredGmGrants.forEach((grant) => lines.push(`// @grant       ${grant}`));
+    requiredGmGrants.forEach((grant) =>
+      lines.push(`// @grant       ${sanitizeMetadataValue(grant)}`),
+    );
   } else {
     lines.push("// @grant       none");
+  }
+
+  if (profile.emitsConnect) {
+    const connectHosts = new Set();
+    const permissionSources = [
+      parsedManifest.permissions,
+      parsedManifest.optional_permissions,
+      parsedManifest.host_permissions,
+      parsedManifest.optional_host_permissions,
+    ];
+    for (const permissions of permissionSources) {
+      for (const permission of permissions || []) {
+        const host = permissionToConnect(permission);
+        if (host) connectHosts.add(host);
+      }
+    }
+    connectHosts.forEach((host) =>
+      lines.push(`// @connect     ${sanitizeMetadataValue(host)}`),
+    );
   }
 
   const iconDataUrl = getIcon(parsedManifest, extensionRoot);
@@ -71,25 +122,22 @@ function generateMetadata(
     });
   }
   lines.push(`// @run-at      ${earliestRunAt}`);
+  lines.push("// @inject-into content");
+  const hasContentScripts = Boolean(content_scripts?.length);
+  if (
+    !hasContentScripts ||
+    content_scripts.every((cs) => cs.all_frames !== true)
+  ) {
+    lines.push("// @noframes");
+  }
   lines.push("// ==/UserScript==");
-  lines.push("");
-  lines.push(
-    minify_sync(
-      fs.readFileSync(
-        path.resolve(__dirname, "templates", "trustedTypes.template.js"),
-        "utf-8",
-      ),
-      {
-        compress: true,
-        mangle: {
-          toplevel: true,
-        },
-      },
-    ).code,
-  );
   lines.push("");
 
   return lines.join("\n");
 }
 
-module.exports = { generateMetadata };
+module.exports = {
+  generateMetadata,
+  permissionToConnect,
+  sanitizeMetadataValue,
+};

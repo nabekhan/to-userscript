@@ -1,20 +1,48 @@
 const path = require("path");
 const fs = require("fs").promises;
 const debug = require("debug")("to-userscript:locales");
+const { isContainedPath, resolveContainedFile } = require("./pathSafety");
+
+const CONTROL_CHARACTER = /[\x00-\x1f\x7f]/;
+
+function validateLocaleName(locale) {
+  if (typeof locale !== "string" || locale.length === 0) {
+    throw new Error("Locale must be a non-empty string");
+  }
+  if (CONTROL_CHARACTER.test(locale)) {
+    throw new Error("Locale contains a control character");
+  }
+  if (locale.includes("/") || locale.includes("\\")) {
+    throw new Error("Locale must not contain path separators");
+  }
+  if (locale === "." || locale === "..") {
+    throw new Error("Locale must not contain path traversal segments");
+  }
+  return locale;
+}
+
+async function getExtensionRoot(manifestPath) {
+  return fs.realpath(path.dirname(path.resolve(manifestPath)));
+}
+
+async function readLocale(extensionRoot, localeName) {
+  const locale = validateLocaleName(localeName);
+  const messagesPath = await resolveContainedFile(
+    extensionRoot,
+    `_locales/${locale}/messages.json`,
+  );
+  return JSON.parse(await fs.readFile(messagesPath, "utf8"));
+}
 
 async function getLocale(manifest, manifestPath, preferredLocale = null) {
   try {
     const LOCALE = preferredLocale || manifest.default_locale || "en";
-    const localePath = path.join(
-      path.dirname(manifestPath),
-      "_locales",
-      LOCALE,
-      "messages.json"
-    );
+    const extensionRoot = await getExtensionRoot(manifestPath);
 
     let locale = null;
+    let usedLocale = LOCALE;
     try {
-      locale = JSON.parse(await fs.readFile(localePath, "utf8"));
+      locale = await readLocale(extensionRoot, LOCALE);
     } catch (localeError) {
       // If preferred locale fails, try default locale
       if (
@@ -22,24 +50,19 @@ async function getLocale(manifest, manifestPath, preferredLocale = null) {
         preferredLocale !== (manifest.default_locale || "en")
       ) {
         const fallbackLocale = manifest.default_locale || "en";
-        const fallbackPath = path.join(
-          path.dirname(manifestPath),
-          "_locales",
-          fallbackLocale,
-          "messages.json"
-        );
         try {
-          locale = JSON.parse(await fs.readFile(fallbackPath, "utf8"));
+          locale = await readLocale(extensionRoot, fallbackLocale);
+          usedLocale = fallbackLocale;
           debug(
             "Locale '%s' not found, using fallback '%s'",
             preferredLocale,
-            fallbackLocale
+            fallbackLocale,
           );
         } catch (fallbackError) {
           debug(
             "No locale files found for '%s' or '%s', using raw text",
             preferredLocale,
-            fallbackLocale
+            fallbackLocale,
           );
         }
       } else {
@@ -56,7 +79,7 @@ async function getLocale(manifest, manifestPath, preferredLocale = null) {
       });
     }
     processString.__data = locale;
-    processString.__locale = LOCALE;
+    processString.__locale = usedLocale;
     return processString;
   } catch (e) {
     debug("Error loading locale: %s", e.message);
@@ -103,15 +126,25 @@ function getLocalizedDescription(manifest, localeProcessor) {
  */
 async function getAvailableLocales(manifestPath) {
   try {
-    const localesDir = path.join(path.dirname(manifestPath), "_locales");
+    const extensionRoot = await getExtensionRoot(manifestPath);
+    const localesDir = await fs.realpath(path.join(extensionRoot, "_locales"));
+    if (!isContainedPath(extensionRoot, localesDir)) {
+      throw new Error("Locales directory escapes the extension root");
+    }
+    if (!(await fs.stat(localesDir)).isDirectory()) {
+      return [];
+    }
     const entries = await fs.readdir(localesDir, { withFileTypes: true });
 
     const locales = [];
     for (const entry of entries) {
       if (entry.isDirectory()) {
-        const messagesFile = path.join(localesDir, entry.name, "messages.json");
         try {
-          await fs.access(messagesFile, fs.constants.F_OK);
+          validateLocaleName(entry.name);
+          await resolveContainedFile(
+            extensionRoot,
+            `_locales/${entry.name}/messages.json`,
+          );
           locales.push(entry.name);
         } catch {
           // Skip directories without messages.json

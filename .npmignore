@@ -3,3 +3,9 @@ extensions
 *.user.js
 node_modules
 .DS_Store
+dist
+test-results
+tests/corpus/.cache
+tests/safari/.cache
+tests/tampermonkey/.cache
+playwright-report

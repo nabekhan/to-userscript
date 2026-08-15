@@ -1,0 +1,3 @@
+html[data-to-userscript-corpus="ready"] {
+  --to-userscript-corpus-ready: 1;
+}

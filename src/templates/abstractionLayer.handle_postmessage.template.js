@@ -1,72 +1,119 @@
-// --- Abstraction layer: Handle postmesage for
-(function () {
-  const pendingRequests = new Map(); // requestId -> { resolve, reject, timeout }
-  let nextRequestId = 1;
+// --- Privileged abstraction bridge for sandboxed extension pages
+const TO_USERSCRIPT_ABSTRACTION_PORTS = new WeakMap();
 
-  window.addEventListener("message", async (event) => {
-    const { type, requestId, method, args } = event.data;
+function _registerToUserscriptAbstractionPort(port, channelToken) {
+  if (
+    !port ||
+    typeof port.postMessage !== "function" ||
+    typeof port.addEventListener !== "function"
+  ) {
+    throw new TypeError("A trusted iframe MessagePort is required");
+  }
+  if (typeof channelToken !== "string" || channelToken.length < 32) {
+    throw new TypeError("A secure abstraction-bridge token is required");
+  }
+  if (TO_USERSCRIPT_ABSTRACTION_PORTS.has(port)) return;
 
-    if (type === "abstraction-request") {
-      try {
-        let result;
+  const listener = (event) =>
+    _handleToUserscriptAbstractionMessage(port, channelToken, event.data);
+  TO_USERSCRIPT_ABSTRACTION_PORTS.set(port, { channelToken, listener });
+  port.addEventListener("message", listener);
+  port.start?.();
+}
 
-        switch (method) {
-          case "_storageSet":
-            result = await _storageSet(args[0]);
-            break;
-          case "_storageGet":
-            result = await _storageGet(args[0]);
-            break;
-          case "_storageRemove":
-            result = await _storageRemove(args[0]);
-            break;
-          case "_storageClear":
-            result = await _storageClear();
-            break;
-          case "_cookieList":
-            result = await _cookieList(args[0]);
-            break;
-          case "_cookieSet":
-            result = await _cookieSet(args[0]);
-            break;
-          case "_cookieDelete":
-            result = await _cookieDelete(args[0]);
-            break;
-          case "_fetch":
-            result = await _fetch(args[0], args[1]);
-            break;
-          case "_registerMenuCommand":
-            result = _registerMenuCommand(args[0], args[1]);
-            break;
-          case "_openTab":
-            result = _openTab(args[0], args[1]);
-            break;
-          case "_initStorage":
-            result = await _initStorage();
-            break;
-          default:
-            throw new Error(`Unknown abstraction method: ${method}`);
-        }
+function _unregisterToUserscriptAbstractionPort(port) {
+  const registration = TO_USERSCRIPT_ABSTRACTION_PORTS.get(port);
+  if (!registration) return;
+  port.removeEventListener("message", registration.listener);
+  TO_USERSCRIPT_ABSTRACTION_PORTS.delete(port);
+}
 
-        event.source.postMessage({
-          type: "abstraction-response",
-          requestId,
-          success: true,
-          result,
-        });
-      } catch (error) {
-        event.source.postMessage({
-          type: "abstraction-response",
-          requestId,
-          success: false,
-          error: {
-            message: error.message,
-            stack: error.stack,
-          },
-        });
-      }
+async function serializeFetchResponse(response) {
+  const body = await response.arrayBuffer();
+  return {
+    __toUserscriptFetchResponse: true,
+    status: response.status,
+    statusText: response.statusText,
+    url: response.url,
+    redirected: response.redirected,
+    headers: Array.from(response.headers.entries()),
+    body,
+  };
+}
+
+async function invoke(method, args) {
+  switch (method) {
+    case "_storageSet":
+      return _storageSet(args[0]);
+    case "_storageGet":
+      return _storageGet(args[0]);
+    case "_storageRemove":
+      return _storageRemove(args[0]);
+    case "_storageClear":
+      return _storageClear();
+    case "_fetch":
+      return serializeFetchResponse(await _fetch(args[0], args[1]));
+    case "_openTab":
+      return _openTab(args[0], args[1]);
+    case "_initStorage":
+      return _initStorage();
+    case "_registerMenuCommand":
+      throw new Error(
+        "Menu-command callbacks cannot cross the sandboxed iframe bridge",
+      );
+    default:
+      throw new Error(`Unknown abstraction method: ${method}`);
+  }
+}
+
+async function _handleToUserscriptAbstractionMessage(
+  port,
+  channelToken,
+  message,
+) {
+  if (
+    !message ||
+    message.__toUserscriptAbstraction !== true ||
+    message.type !== "request" ||
+    message.channelToken !== channelToken
+  ) {
+    return;
+  }
+
+  const requestId = message.requestId;
+  if (
+    (typeof requestId !== "number" && typeof requestId !== "string") ||
+    typeof message.method !== "string" ||
+    !Array.isArray(message.args)
+  ) {
+    return;
+  }
+
+  const response = {
+    __toUserscriptAbstraction: true,
+    type: "response",
+    channelToken: message.channelToken,
+    requestId,
+    success: false,
+  };
+  const transfer = [];
+
+  try {
+    response.result = await invoke(message.method, message.args);
+    response.success = true;
+    if (response.result?.__toUserscriptFetchResponse) {
+      transfer.push(response.result.body);
     }
-  });
+  } catch (error) {
+    response.error = {
+      name: error?.name || "Error",
+      message: error?.message || String(error),
+    };
+  }
 
-  _log("[PostMessage Handler] Abstraction layer message handler initialized");
-})();
+  try {
+    port.postMessage(response, transfer);
+  } catch (error) {
+    _error("Failed to send abstraction response:", error);
+  }
+}

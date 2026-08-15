@@ -1,4 +1,6 @@
 // -- Polyfill Implementation
+const TO_USERSCRIPT_STORAGE_CHANGE_LISTENERS = new Map();
+
 function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
   // Generate a unique context ID for this polyfill instance
   const contextType = isBackground
@@ -10,68 +12,361 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
     .toString(36)
     .substring(2, 15)}`;
 
+  function _stableNumericId(value) {
+    let hash = 2166136261;
+    for (const character of String(value)) {
+      hash ^= character.codePointAt(0);
+      hash = Math.imul(hash, 16777619);
+    }
+    return ((hash >>> 0) % 1_000_000_000) + 1;
+  }
+
+  const runtimeId =
+    typeof INJECTED_MANIFEST !== "undefined" && INJECTED_MANIFEST?._id
+      ? String(INJECTED_MANIFEST._id)
+      : "converted-extension";
+  const currentLocation =
+    typeof CURRENT_LOCATION === "string"
+      ? CURRENT_LOCATION
+      : String(window.location?.href || "");
+  const currentTabId = _stableNumericId(`${runtimeId}:${currentLocation}`);
+  let nextSyntheticTabId = currentTabId + 1;
+  let nextSyntheticNotificationId = 1;
+  let nextSyntheticMenuId = 1;
+
+  function _unsupportedApiError(apiPath) {
+    const error = new Error(
+      `Unsupported WebExtension API in converted userscript: chrome.${apiPath}`,
+    );
+    error.name = "NotSupportedError";
+    return error;
+  }
+
+  const _unsupportedMethod = (apiPath) => () => {
+    throw _unsupportedApiError(apiPath);
+  };
+  const _unsupportedEvent = (apiPath) =>
+    Object.freeze({
+      addListener: _unsupportedMethod(`${apiPath}.addListener`),
+      removeListener: _unsupportedMethod(`${apiPath}.removeListener`),
+      hasListener: _unsupportedMethod(`${apiPath}.hasListener`),
+      hasListeners: _unsupportedMethod(`${apiPath}.hasListeners`),
+    });
+  const _unsupportedNamespace = (
+    apiPath,
+    methodNames = [],
+    eventNames = [],
+  ) => {
+    const namespace = {};
+    for (const methodName of methodNames) {
+      namespace[methodName] = _unsupportedMethod(`${apiPath}.${methodName}`);
+    }
+    for (const eventName of eventNames) {
+      namespace[eventName] = _unsupportedEvent(`${apiPath}.${eventName}`);
+    }
+    return Object.freeze(namespace);
+  };
+
+  function _withOptionalCallback(promise, callback, apiPath) {
+    if (callback === undefined) return promise;
+    if (typeof callback !== "function") {
+      throw new TypeError(`chrome.${apiPath} callback must be a function`);
+    }
+    promise.then(
+      (result) => callback(result),
+      (error) => {
+        _error(`chrome.${apiPath} failed:`, error);
+        callback(undefined);
+      },
+    );
+    return undefined;
+  }
+
   const IS_IFRAME = "{{IS_IFRAME}}" === "true";
   const BUS = (function () {
-    if (globalThis.__BUS) {
-      return globalThis.__BUS;
+    const busType = IS_IFRAME ? "iframe" : "page";
+    const busKey = `{{SCRIPT_ID}}:${busType}`;
+    if (!TO_USERSCRIPT_EVENT_BUSES.has(busKey)) {
+      TO_USERSCRIPT_EVENT_BUSES.set(
+        busKey,
+        createEventBus("{{SCRIPT_ID}}", busType),
+      );
     }
-    globalThis.__BUS = createEventBus(
-      "{{SCRIPT_ID}}",
-      IS_IFRAME ? "iframe" : "page",
-    );
-    return globalThis.__BUS;
+    return TO_USERSCRIPT_EVENT_BUSES.get(busKey);
   })();
-  const RUNTIME = createRuntime(isBackground ? "background" : "tab", BUS);
-  const createNoopListeners = () => ({
-    addListener: (callback) => {
-      _log("addListener", callback);
-    },
-    removeListener: (callback) => {
-      _log("removeListener", callback);
-    },
+  const RUNTIME = createRuntime(isBackground ? "background" : "tab", BUS, {
+    extensionId: runtimeId,
+    tabId: currentTabId,
+    url: currentLocation,
   });
-  // TODO: Stub
-  const storageChangeListeners = new Set();
+  const storageListenerKey = `${runtimeId}:${IS_IFRAME ? "iframe" : "page"}`;
+  if (!TO_USERSCRIPT_STORAGE_CHANGE_LISTENERS.has(storageListenerKey)) {
+    TO_USERSCRIPT_STORAGE_CHANGE_LISTENERS.set(storageListenerKey, new Set());
+  }
+  const storageChangeListeners =
+    TO_USERSCRIPT_STORAGE_CHANGE_LISTENERS.get(storageListenerKey);
+  const contextMenuItems = new Map();
+  const contextMenuClickListeners = new Set();
+  const notificationItems = new Map();
   function broadcastStorageChange(changes, areaName) {
+    if (Object.keys(changes).length === 0) return;
     storageChangeListeners.forEach((listener) => {
-      listener(changes, areaName);
+      try {
+        listener(changes, areaName);
+      } catch (error) {
+        _error("Error in storage.onChanged listener:", error);
+      }
     });
   }
 
-  let REQ_PERMS = [];
+  function _storageValuesEqual(left, right) {
+    if (Object.is(left, right)) return true;
+    try {
+      return JSON.stringify(left) === JSON.stringify(right);
+    } catch {
+      return false;
+    }
+  }
+
+  function _withStorageCallback(promise, callback, fallbackValue) {
+    if (typeof callback !== "function") return promise;
+    promise.then(
+      (result) => {
+        try {
+          callback(result);
+        } catch (error) {
+          _error("Error in storage callback:", error);
+        }
+      },
+      (error) => {
+        _error("Storage operation failed:", error);
+        try {
+          callback(fallbackValue);
+        } catch (callbackError) {
+          _error("Error in failed storage callback:", callbackError);
+        }
+      },
+    );
+    return undefined;
+  }
+
+  const storagePhysicalPrefix = `__to_userscript_storage__:${runtimeId}:`;
+
+  function _storageAreaPrefix(areaName) {
+    return `${storagePhysicalPrefix}${areaName}:`;
+  }
+
+  function _storagePhysicalKey(areaName, logicalKey) {
+    if (typeof logicalKey !== "string") {
+      throw new TypeError("storage keys must be strings");
+    }
+    return `${_storageAreaPrefix(areaName)}${logicalKey}`;
+  }
+
+  function _defineStorageValue(target, key, value) {
+    Object.defineProperty(target, key, {
+      configurable: true,
+      enumerable: true,
+      writable: true,
+      value,
+    });
+  }
+
+  async function _storageAreaGet(areaName, keys) {
+    if (keys === null || keys === undefined) {
+      const prefix = _storageAreaPrefix(areaName);
+      const storedValues = await _storageGet(null);
+      const result = {};
+      for (const [physicalKey, value] of Object.entries(storedValues)) {
+        if (physicalKey.startsWith(prefix)) {
+          _defineStorageValue(result, physicalKey.slice(prefix.length), value);
+        }
+      }
+      return result;
+    }
+
+    let logicalKeys;
+    let defaults = null;
+    if (typeof keys === "string") {
+      logicalKeys = [keys];
+    } else if (Array.isArray(keys)) {
+      if (keys.some((key) => typeof key !== "string")) {
+        throw new TypeError("storage.get keys must be strings");
+      }
+      logicalKeys = keys;
+    } else if (typeof keys === "object") {
+      logicalKeys = Object.keys(keys);
+      defaults = keys;
+    } else {
+      throw new TypeError(
+        "storage.get requires null, a string, a string array, or a defaults object",
+      );
+    }
+
+    const physicalRequest = defaults ? {} : [];
+    for (const logicalKey of logicalKeys) {
+      const physicalKey = _storagePhysicalKey(areaName, logicalKey);
+      if (defaults) {
+        _defineStorageValue(physicalRequest, physicalKey, defaults[logicalKey]);
+      } else {
+        physicalRequest.push(physicalKey);
+      }
+    }
+
+    const storedValues = await _storageGet(physicalRequest);
+    const result = {};
+    for (const logicalKey of logicalKeys) {
+      const physicalKey = _storagePhysicalKey(areaName, logicalKey);
+      if (Object.prototype.hasOwnProperty.call(storedValues, physicalKey)) {
+        _defineStorageValue(result, logicalKey, storedValues[physicalKey]);
+      }
+    }
+    return result;
+  }
+
+  function _storageAreaSet(areaName, items) {
+    const physicalItems = {};
+    for (const key of Object.keys(items)) {
+      _defineStorageValue(
+        physicalItems,
+        _storagePhysicalKey(areaName, key),
+        items[key],
+      );
+    }
+    return _storageSet(physicalItems);
+  }
+
+  function _storageAreaRemove(areaName, keys) {
+    return _storageRemove(
+      keys.map((key) => _storagePhysicalKey(areaName, key)),
+    );
+  }
+
+  async function _storageAreaClear(areaName) {
+    const prefix = _storageAreaPrefix(areaName);
+    const storedValues = await _storageGet(null);
+    const physicalKeys = Object.keys(storedValues).filter((key) =>
+      key.startsWith(prefix),
+    );
+    if (physicalKeys.length > 0) await _storageRemove(physicalKeys);
+  }
+
+  function _createStorageArea(areaName) {
+    return {
+      get(keys, callback) {
+        const promise = Promise.resolve().then(() =>
+          _storageAreaGet(areaName, keys),
+        );
+        return _withStorageCallback(promise, callback, {});
+      },
+      set(items, callback) {
+        const promise = (async () => {
+          if (!items || typeof items !== "object" || Array.isArray(items)) {
+            throw new TypeError("storage.set requires a plain object");
+          }
+          const keys = Object.keys(items);
+          const previous =
+            keys.length > 0 ? await _storageAreaGet(areaName, keys) : {};
+          await _storageAreaSet(areaName, items);
+          const changes = {};
+          for (const key of keys) {
+            const oldValue = previous[key];
+            const newValue = items[key];
+            if (!_storageValuesEqual(oldValue, newValue)) {
+              changes[key] = { oldValue, newValue };
+            }
+          }
+          broadcastStorageChange(changes, areaName);
+        })();
+        return _withStorageCallback(promise, callback);
+      },
+      remove(keys, callback) {
+        const promise = (async () => {
+          const keyList = typeof keys === "string" ? [keys] : keys;
+          if (
+            !Array.isArray(keyList) ||
+            keyList.some((key) => typeof key !== "string")
+          ) {
+            throw new TypeError(
+              "storage.remove requires a string or string array",
+            );
+          }
+          const previous = await _storageAreaGet(areaName, keyList);
+          await _storageAreaRemove(areaName, keyList);
+          const changes = {};
+          for (const key of keyList) {
+            if (Object.prototype.hasOwnProperty.call(previous, key)) {
+              changes[key] = { oldValue: previous[key], newValue: undefined };
+            }
+          }
+          broadcastStorageChange(changes, areaName);
+        })();
+        return _withStorageCallback(promise, callback);
+      },
+      clear(callback) {
+        const promise = (async () => {
+          const previous = await _storageAreaGet(areaName, null);
+          await _storageAreaClear(areaName);
+          const changes = Object.fromEntries(
+            Object.entries(previous).map(([key, oldValue]) => [
+              key,
+              { oldValue, newValue: undefined },
+            ]),
+          );
+          broadcastStorageChange(changes, areaName);
+        })();
+        return _withStorageCallback(promise, callback);
+      },
+      // GM storage does not expose manager-level byte accounting, and its
+      // serialization overhead is implementation-dependent. Returning a
+      // logical JSON estimate would not implement WebExtension quota semantics.
+      getBytesInUse: _unsupportedMethod(`storage.${areaName}.getBytesInUse`),
+      setAccessLevel: _unsupportedMethod(`storage.${areaName}.setAccessLevel`),
+    };
+  }
+
+  function _createUnsupportedStorageArea(areaName) {
+    return _unsupportedNamespace(`storage.${areaName}`, [
+      "get",
+      "set",
+      "remove",
+      "clear",
+      "getBytesInUse",
+      "setAccessLevel",
+    ]);
+  }
 
   // --- Chrome polyfill
   let chrome = {
     extension: {
-      isAllowedIncognitoAccess: () => Promise.resolve(true),
-      sendMessage: (...args) => _messagingHandler.sendMessage(...args),
+      getURL: (...args) => chrome.runtime.getURL(...args),
+      connect: (...args) => RUNTIME.connect(...args),
+      sendMessage: (...args) => RUNTIME.sendMessage(...args),
+      onConnect: RUNTIME.onConnect,
+      onMessage: RUNTIME.onMessage,
+      isAllowedIncognitoAccess: _unsupportedMethod(
+        "extension.isAllowedIncognitoAccess",
+      ),
+      isAllowedFileSchemeAccess: _unsupportedMethod(
+        "extension.isAllowedFileSchemeAccess",
+      ),
+      getBackgroundPage: _unsupportedMethod("extension.getBackgroundPage"),
+      getExtensionTabs: _unsupportedMethod("extension.getExtensionTabs"),
+      getViews: _unsupportedMethod("extension.getViews"),
+      sendRequest: _unsupportedMethod("extension.sendRequest"),
+      setUpdateUrlData: _unsupportedMethod("extension.setUpdateUrlData"),
+      onConnectExternal: _unsupportedEvent("extension.onConnectExternal"),
+      onMessageExternal: _unsupportedEvent("extension.onMessageExternal"),
+      onRequest: _unsupportedEvent("extension.onRequest"),
+      onRequestExternal: _unsupportedEvent("extension.onRequestExternal"),
     },
     permissions: {
-      // TODO: Remove origin permission means exclude from origin in startup (when checking for content scripts)
-      request: (permissions, callback) => {
-        _log("permissions.request", permissions, callback);
-        if (Array.isArray(permissions)) {
-          REQ_PERMS = [...REQ_PERMS, ...permissions];
-        }
-        if (typeof callback === "function") {
-          callback(permissions);
-        }
-        return Promise.resolve(permissions);
-      },
-      contains: (permissions, callback) => {
-        if (typeof callback === "function") {
-          callback(true);
-        }
-        return Promise.resolve(true);
-      },
-      getAll: () => {
-        return Promise.resolve({
-          permissions: EXTENSION_PERMISSIONS,
-          origins: ORIGIN_PERMISSIONS,
-        });
-      },
-      onAdded: createNoopListeners(),
-      onRemoved: createNoopListeners(),
+      request: _unsupportedMethod("permissions.request"),
+      remove: _unsupportedMethod("permissions.remove"),
+      contains: _unsupportedMethod("permissions.contains"),
+      getAll: _unsupportedMethod("permissions.getAll"),
+      onAdded: _unsupportedEvent("permissions.onAdded"),
+      onRemoved: _unsupportedEvent("permissions.onRemoved"),
     },
     i18n: {
       getUILanguage: () => {
@@ -81,39 +376,76 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
         if (typeof substitutions === "string") {
           substitutions = [substitutions];
         }
-        if (typeof LOCALE_KEYS !== "undefined" && LOCALE_KEYS[key]) {
-          return LOCALE_KEYS[key].message?.replace(
-            /\$(\d+)/g,
-            (match, p1) => substitutions[p1 - 1] || match,
-          );
-        }
-        return key;
+        if (!Array.isArray(substitutions)) substitutions = [substitutions];
+        const entry =
+          typeof LOCALE_KEYS !== "undefined" ? LOCALE_KEYS[key] : null;
+        if (!entry || typeof entry.message !== "string") return "";
+
+        const placeholders = Object.fromEntries(
+          Object.entries(entry.placeholders || {}).map(([name, value]) => [
+            name.toLowerCase(),
+            value,
+          ]),
+        );
+        const expanded = entry.message.replace(
+          /\$([a-z][a-z0-9_]*)\$/gi,
+          (match, name) => {
+            const placeholder = placeholders[name.toLowerCase()];
+            return typeof placeholder?.content === "string"
+              ? placeholder.content
+              : match;
+          },
+        );
+        return expanded.replace(/\$(\$|\d+)/g, (match, token) => {
+          if (token === "$") return "$";
+          const replacement = substitutions[Number(token) - 1];
+          return replacement === undefined ? match : String(replacement);
+        });
       },
+      detectLanguage: _unsupportedMethod("i18n.detectLanguage"),
+      getAcceptLanguages: _unsupportedMethod("i18n.getAcceptLanguages"),
+      getPreferredSystemLanguages: _unsupportedMethod(
+        "i18n.getPreferredSystemLanguages",
+      ),
     },
     alarms: {
-      onAlarm: createNoopListeners(),
-      create: () => {
-        _log("alarms.create", arguments);
-      },
-      get: () => {
-        _log("alarms.get", arguments);
-      },
+      onAlarm: _unsupportedEvent("alarms.onAlarm"),
+      create: _unsupportedMethod("alarms.create"),
+      get: _unsupportedMethod("alarms.get"),
+      getAll: _unsupportedMethod("alarms.getAll"),
+      clear: _unsupportedMethod("alarms.clear"),
+      clearAll: _unsupportedMethod("alarms.clearAll"),
     },
     runtime: {
       ...RUNTIME,
-      onInstalled: createNoopListeners(),
-      onStartup: createNoopListeners(),
-      // TODO: Postmessage to parent to open options page or call openOptionsPage
+      onInstalled: _unsupportedEvent("runtime.onInstalled"),
+      onStartup: _unsupportedEvent("runtime.onStartup"),
+      onSuspend: _unsupportedEvent("runtime.onSuspend"),
+      onSuspendCanceled: _unsupportedEvent("runtime.onSuspendCanceled"),
+      onConnectExternal: _unsupportedEvent("runtime.onConnectExternal"),
+      onMessageExternal: _unsupportedEvent("runtime.onMessageExternal"),
+      onBrowserUpdateAvailable: _unsupportedEvent(
+        "runtime.onBrowserUpdateAvailable",
+      ),
+      onPerformanceWarning: _unsupportedEvent("runtime.onPerformanceWarning"),
+      onRestartRequired: _unsupportedEvent("runtime.onRestartRequired"),
+      onUpdateAvailable: _unsupportedEvent("runtime.onUpdateAvailable"),
       openOptionsPage: () => {
-        // const url = chrome.runtime.getURL(OPTIONS_PAGE_PATH);
-        // console.log("openOptionsPage", _openTab, url, EXTENSION_ASSETS_MAP);
-        // _openTab(url);
         if (typeof openOptionsPage === "function") {
-          openOptionsPage();
-        } else if (window.parent) {
-          window.parent.postMessage({ type: "openOptionsPage" }, "*");
+          return openOptionsPage();
+        } else if (
+          IS_IFRAME &&
+          typeof _getToUserscriptIframeBridge === "function"
+        ) {
+          _getToUserscriptIframeBridge().postMessage({
+            __toUserscriptUi: true,
+            channelToken: _getToUserscriptChannelToken(),
+            action: "open-options",
+          });
+          return Promise.resolve();
         } else {
           _warn("openOptionsPage not available.");
+          return Promise.resolve();
         }
       },
       getManifest: () => {
@@ -147,10 +479,23 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
         }
         return path;
       },
-      id: "polyfilled-extension-" + Math.random().toString(36).substring(2, 15),
+      id: runtimeId,
       lastError: null,
-      setUninstallURL: () => {},
-      setUpdateURL: () => {},
+      connectNative: _unsupportedMethod("runtime.connectNative"),
+      sendNativeMessage: _unsupportedMethod("runtime.sendNativeMessage"),
+      getBackgroundPage: _unsupportedMethod("runtime.getBackgroundPage"),
+      getContexts: _unsupportedMethod("runtime.getContexts"),
+      getContextId: _unsupportedMethod("runtime.getContextId"),
+      getFrameId: _unsupportedMethod("runtime.getFrameId"),
+      getPackageDirectoryEntry: _unsupportedMethod(
+        "runtime.getPackageDirectoryEntry",
+      ),
+      reload: _unsupportedMethod("runtime.reload"),
+      requestUpdateCheck: _unsupportedMethod("runtime.requestUpdateCheck"),
+      restart: _unsupportedMethod("runtime.restart"),
+      restartAfterDelay: _unsupportedMethod("runtime.restartAfterDelay"),
+      setUninstallURL: _unsupportedMethod("runtime.setUninstallURL"),
+      setUpdateURL: _unsupportedMethod("runtime.setUpdateURL"),
       getPlatformInfo: async () => {
         const platform = {
           os: "unknown",
@@ -205,567 +550,562 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
       },
     },
     storage: {
-      local: {
-        get: function (keys, callback) {
-          if (typeof _storageGet !== "function")
-            throw new Error("_storageGet not defined");
-
-          const promise = _storageGet(keys);
-
-          if (typeof callback === "function") {
-            promise
-              .then((result) => {
-                try {
-                  callback(result);
-                } catch (e) {
-                  _error("Error in storage.get callback:", e);
-                }
-              })
-              .catch((error) => {
-                _error("Storage.get error:", error);
-                callback({});
-              });
-            return;
-          }
-
-          return promise;
-        },
-        set: function (items, callback) {
-          if (typeof _storageSet !== "function")
-            throw new Error("_storageSet not defined");
-
-          const promise = _storageSet(items).then((result) => {
-            broadcastStorageChange(items, "local");
-            return result;
-          });
-
-          if (typeof callback === "function") {
-            promise
-              .then((result) => {
-                try {
-                  callback(result);
-                } catch (e) {
-                  _error("Error in storage.set callback:", e);
-                }
-              })
-              .catch((error) => {
-                _error("Storage.set error:", error);
-                callback();
-              });
-            return;
-          }
-
-          return promise;
-        },
-        remove: function (keys, callback) {
-          if (typeof _storageRemove !== "function")
-            throw new Error("_storageRemove not defined");
-
-          const promise = _storageRemove(keys).then((result) => {
-            const changes = {};
-            const keyList = Array.isArray(keys) ? keys : [keys];
-            keyList.forEach((key) => {
-              changes[key] = { oldValue: undefined, newValue: undefined };
-            });
-            broadcastStorageChange(changes, "local");
-            return result;
-          });
-
-          if (typeof callback === "function") {
-            promise
-              .then((result) => {
-                try {
-                  callback(result);
-                } catch (e) {
-                  _error("Error in storage.remove callback:", e);
-                }
-              })
-              .catch((error) => {
-                _error("Storage.remove error:", error);
-                callback();
-              });
-            return;
-          }
-
-          return promise;
-        },
-        clear: function (callback) {
-          if (typeof _storageClear !== "function")
-            throw new Error("_storageClear not defined");
-
-          const promise = _storageClear().then((result) => {
-            broadcastStorageChange({}, "local");
-            return result;
-          });
-
-          if (typeof callback === "function") {
-            promise
-              .then((result) => {
-                try {
-                  callback(result);
-                } catch (e) {
-                  _error("Error in storage.clear callback:", e);
-                }
-              })
-              .catch((error) => {
-                _error("Storage.clear error:", error);
-                callback();
-              });
-            return;
-          }
-
-          return promise;
-        },
-        onChanged: {
-          addListener: (callback) => {
-            storageChangeListeners.add(callback);
-          },
-          removeListener: (callback) => {
-            storageChangeListeners.delete(callback);
-          },
-        },
-      },
-      sync: {
-        get: function (keys, callback) {
-          _warn("chrome.storage.sync polyfill maps to local");
-          return chrome.storage.local.get(keys, callback);
-        },
-        set: function (items, callback) {
-          _warn("chrome.storage.sync polyfill maps to local");
-
-          const promise = chrome.storage.local.set(items).then((result) => {
-            broadcastStorageChange(items, "sync");
-            return result;
-          });
-
-          if (typeof callback === "function") {
-            promise
-              .then((result) => {
-                try {
-                  callback(result);
-                } catch (e) {
-                  _error("Error in storage.sync.set callback:", e);
-                }
-              })
-              .catch((error) => {
-                _error("Storage.sync.set error:", error);
-                callback();
-              });
-            return;
-          }
-
-          return promise;
-        },
-        remove: function (keys, callback) {
-          _warn("chrome.storage.sync polyfill maps to local");
-
-          const promise = chrome.storage.local.remove(keys).then((result) => {
-            const changes = {};
-            const keyList = Array.isArray(keys) ? keys : [keys];
-            keyList.forEach((key) => {
-              changes[key] = { oldValue: undefined, newValue: undefined };
-            });
-            broadcastStorageChange(changes, "sync");
-            return result;
-          });
-
-          if (typeof callback === "function") {
-            promise
-              .then((result) => {
-                try {
-                  callback(result);
-                } catch (e) {
-                  _error("Error in storage.sync.remove callback:", e);
-                }
-              })
-              .catch((error) => {
-                _error("Storage.sync.remove error:", error);
-                callback();
-              });
-            return;
-          }
-
-          return promise;
-        },
-        clear: function (callback) {
-          _warn("chrome.storage.sync polyfill maps to local");
-
-          const promise = chrome.storage.local.clear().then((result) => {
-            broadcastStorageChange({}, "sync");
-            return result;
-          });
-
-          if (typeof callback === "function") {
-            promise
-              .then((result) => {
-                try {
-                  callback(result);
-                } catch (e) {
-                  _error("Error in storage.sync.clear callback:", e);
-                }
-              })
-              .catch((error) => {
-                _error("Storage.sync.clear error:", error);
-                callback();
-              });
-            return;
-          }
-
-          return promise;
-        },
-        onChanged: {
-          addListener: (callback) => {
-            storageChangeListeners.add(callback);
-          },
-          removeListener: (callback) => {
-            storageChangeListeners.delete(callback);
-          },
-        },
-      },
+      local: _createStorageArea("local"),
+      // This remains device-local GM storage rather than browser sync, but it
+      // has a separate physical keyspace so local operations cannot cross it.
+      sync: _createStorageArea("sync"),
       onChanged: {
-        addListener: (callback) => {
+        addListener(callback) {
           storageChangeListeners.add(callback);
         },
-        removeListener: (callback) => {
+        removeListener(callback) {
           storageChangeListeners.delete(callback);
         },
-      },
-      managed: {
-        get: function (keys, callback) {
-          _warn("chrome.storage.managed polyfill is read-only empty.");
-
-          const promise = Promise.resolve({});
-
-          if (typeof callback === "function") {
-            promise.then((result) => {
-              try {
-                callback(result);
-              } catch (e) {
-                _error("Error in storage.managed.get callback:", e);
-              }
-            });
-            return;
-          }
-
-          return promise;
+        hasListener(callback) {
+          return storageChangeListeners.has(callback);
+        },
+        hasListeners() {
+          return storageChangeListeners.size > 0;
         },
       },
+      managed: _createUnsupportedStorageArea("managed"),
+      session: _createUnsupportedStorageArea("session"),
     },
-    cookies: (function () {
-      const cookieChangeListeners = new Set();
-      function broadcastCookieChange(changeInfo) {
-        cookieChangeListeners.forEach((listener) => {
-          try {
-            listener(changeInfo);
-          } catch (e) {
-            _error("Error in cookies.onChanged listener:", e);
-          }
-        });
-      }
-
-      function handlePromiseCallback(promise, callback) {
-        if (typeof callback === "function") {
-          promise
-            .then((result) => callback(result))
-            .catch((error) => {
-              // chrome.runtime.lastError = { message: error.message }; // TODO: Implement lastError
-              _error(error);
-              callback(); // Call with undefined on error
-            });
-          return;
-        }
-        return promise;
-      }
-
-      return {
-        get: function (details, callback) {
-          if (typeof _cookieList !== "function") {
-            return handlePromiseCallback(
-              Promise.reject(new Error("_cookieList not defined")),
-              callback,
-            );
-          }
-          const promise = _cookieList({
-            url: details.url,
-            name: details.name,
-            storeId: details.storeId,
-            partitionKey: details.partitionKey,
-          }).then((cookies) => {
-            if (!cookies || cookies.length === 0) {
-              return null;
-            }
-            // Sort by path length (longest first), then creation time (earliest first, if available)
-            cookies.sort((a, b) => {
-              const pathLenDiff = (b.path || "").length - (a.path || "").length;
-              if (pathLenDiff !== 0) return pathLenDiff;
-              return (a.creationTime || 0) - (b.creationTime || 0);
-            });
-            return cookies[0];
-          });
-          return handlePromiseCallback(promise, callback);
-        },
-
-        getAll: function (details, callback) {
-          if (typeof _cookieList !== "function") {
-            return handlePromiseCallback(
-              Promise.reject(new Error("_cookieList not defined")),
-              callback,
-            );
-          }
-          if (details.partitionKey) {
-            _warn(
-              "cookies.getAll: partitionKey is not fully supported in this environment.",
-            );
-          }
-          const promise = _cookieList(details);
-          return handlePromiseCallback(promise, callback);
-        },
-
-        set: function (details, callback) {
-          const promise = (async () => {
-            if (
-              typeof _cookieSet !== "function" ||
-              typeof _cookieList !== "function"
-            ) {
-              throw new Error("_cookieSet or _cookieList not defined");
-            }
-            if (details.partitionKey) {
-              _warn(
-                "cookies.set: partitionKey is not fully supported in this environment.",
-              );
-            }
-
-            const getDetails = {
-              url: details.url,
-              name: details.name,
-              storeId: details.storeId,
-            };
-            const oldCookies = await _cookieList(getDetails);
-            const oldCookie = oldCookies && oldCookies[0];
-
-            if (oldCookie) {
-              broadcastCookieChange({
-                cause: "overwrite",
-                cookie: oldCookie,
-                removed: true,
-              });
-            }
-
-            await _cookieSet(details);
-            const newCookies = await _cookieList(getDetails);
-            const newCookie = newCookies && newCookies[0];
-
-            if (newCookie) {
-              broadcastCookieChange({
-                cause: "explicit",
-                cookie: newCookie,
-                removed: false,
-              });
-            }
-            return newCookie || null;
-          })();
-          return handlePromiseCallback(promise, callback);
-        },
-
-        remove: function (details, callback) {
-          const promise = (async () => {
-            if (
-              typeof _cookieDelete !== "function" ||
-              typeof _cookieList !== "function"
-            ) {
-              throw new Error("_cookieDelete or _cookieList not defined");
-            }
-            const oldCookies = await _cookieList(details);
-            const oldCookie = oldCookies && oldCookies[0];
-
-            if (!oldCookie) return null; // Nothing to remove
-
-            await _cookieDelete(details);
-
-            broadcastCookieChange({
-              cause: "explicit",
-              cookie: oldCookie,
-              removed: true,
-            });
-
-            return {
-              url: details.url,
-              name: details.name,
-              storeId: details.storeId || "0",
-              partitionKey: details.partitionKey,
-            };
-          })();
-          return handlePromiseCallback(promise, callback);
-        },
-
-        getAllCookieStores: function (callback) {
-          const promise = Promise.resolve([
-            { id: "0", tabIds: [1] }, // Mock store for the current context
-          ]);
-          return handlePromiseCallback(promise, callback);
-        },
-
-        getPartitionKey: function (details, callback) {
-          _warn(
-            "chrome.cookies.getPartitionKey is not supported in this environment.",
-          );
-          const promise = Promise.resolve({ partitionKey: {} }); // Return empty partition key
-          return handlePromiseCallback(promise, callback);
-        },
-
-        onChanged: {
-          addListener: (callback) => {
-            if (typeof callback === "function") {
-              cookieChangeListeners.add(callback);
-            }
-          },
-          removeListener: (callback) => {
-            cookieChangeListeners.delete(callback);
-          },
-        },
-      };
-    })(),
+    action: _unsupportedNamespace(
+      "action",
+      [
+        "disable",
+        "enable",
+        "getBadgeBackgroundColor",
+        "getBadgeText",
+        "getBadgeTextColor",
+        "getPopup",
+        "getTitle",
+        "getUserSettings",
+        "isEnabled",
+        "openPopup",
+        "setBadgeBackgroundColor",
+        "setBadgeText",
+        "setBadgeTextColor",
+        "setIcon",
+        "setPopup",
+        "setTitle",
+      ],
+      ["onClicked", "onUserSettingsChanged"],
+    ),
+    browserAction: _unsupportedNamespace(
+      "browserAction",
+      [
+        "disable",
+        "enable",
+        "getBadgeBackgroundColor",
+        "getBadgeText",
+        "getBadgeTextColor",
+        "getPopup",
+        "getTitle",
+        "isEnabled",
+        "openPopup",
+        "setBadgeBackgroundColor",
+        "setBadgeText",
+        "setBadgeTextColor",
+        "setIcon",
+        "setPopup",
+        "setTitle",
+      ],
+      ["onClicked"],
+    ),
+    pageAction: _unsupportedNamespace(
+      "pageAction",
+      [
+        "getPopup",
+        "getTitle",
+        "hide",
+        "isShown",
+        "openPopup",
+        "setIcon",
+        "setPopup",
+        "setTitle",
+        "show",
+      ],
+      ["onClicked"],
+    ),
+    bookmarks: _unsupportedNamespace(
+      "bookmarks",
+      [
+        "create",
+        "get",
+        "getChildren",
+        "getRecent",
+        "getSubTree",
+        "getTree",
+        "move",
+        "remove",
+        "removeTree",
+        "search",
+        "update",
+      ],
+      [
+        "onChanged",
+        "onChildrenReordered",
+        "onCreated",
+        "onImportBegan",
+        "onImportEnded",
+        "onMoved",
+        "onRemoved",
+      ],
+    ),
+    commands: _unsupportedNamespace(
+      "commands",
+      ["getAll", "openShortcutSettings", "reset", "update"],
+      ["onChanged", "onCommand"],
+    ),
+    declarativeNetRequest: _unsupportedNamespace(
+      "declarativeNetRequest",
+      [
+        "getAvailableStaticRuleCount",
+        "getDisabledRuleIds",
+        "getDynamicRules",
+        "getEnabledRulesets",
+        "getMatchedRules",
+        "getSessionRules",
+        "isRegexSupported",
+        "setExtensionActionOptions",
+        "testMatchOutcome",
+        "updateDynamicRules",
+        "updateEnabledRulesets",
+        "updateSessionRules",
+        "updateStaticRules",
+      ],
+      ["onRuleMatchedDebug"],
+    ),
+    devtools: Object.freeze({
+      inspectedWindow: _unsupportedNamespace("devtools.inspectedWindow", [
+        "eval",
+        "getResources",
+        "reload",
+      ]),
+      network: _unsupportedNamespace(
+        "devtools.network",
+        ["getHAR"],
+        ["onNavigated", "onRequestFinished"],
+      ),
+      panels: Object.freeze({
+        ..._unsupportedNamespace(
+          "devtools.panels",
+          ["create", "openResource", "setOpenResourceHandler"],
+          ["onThemeChanged"],
+        ),
+        elements: _unsupportedNamespace(
+          "devtools.panels.elements",
+          ["createSidebarPane"],
+          ["onSelectionChanged"],
+        ),
+      }),
+    }),
+    history: _unsupportedNamespace(
+      "history",
+      [
+        "addUrl",
+        "deleteAll",
+        "deleteRange",
+        "deleteUrl",
+        "getVisits",
+        "search",
+      ],
+      ["onTitleChanged", "onVisited", "onVisitRemoved"],
+    ),
+    identity: _unsupportedNamespace(
+      "identity",
+      [
+        "clearAllCachedAuthTokens",
+        "getAccounts",
+        "getAuthToken",
+        "getProfileUserInfo",
+        "getRedirectURL",
+        "launchWebAuthFlow",
+        "removeCachedAuthToken",
+      ],
+      ["onSignInChanged"],
+    ),
+    management: _unsupportedNamespace(
+      "management",
+      [
+        "createAppShortcut",
+        "generateAppForLink",
+        "get",
+        "getAll",
+        "getPermissionWarningsById",
+        "getPermissionWarningsByManifest",
+        "getSelf",
+        "installReplacement",
+        "launchApp",
+        "setEnabled",
+        "setLaunchType",
+        "uninstall",
+        "uninstallSelf",
+      ],
+      ["onDisabled", "onEnabled", "onInstalled", "onUninstalled"],
+    ),
+    omnibox: _unsupportedNamespace(
+      "omnibox",
+      ["setDefaultSuggestion"],
+      [
+        "onDeleteSuggestion",
+        "onInputCancelled",
+        "onInputChanged",
+        "onInputEntered",
+        "onInputStarted",
+      ],
+    ),
+    scripting: _unsupportedNamespace("scripting", [
+      "executeScript",
+      "getRegisteredContentScripts",
+      "insertCSS",
+      "registerContentScripts",
+      "removeCSS",
+      "unregisterContentScripts",
+      "updateContentScripts",
+    ]),
+    sidePanel: _unsupportedNamespace(
+      "sidePanel",
+      [
+        "close",
+        "getLayout",
+        "getOptions",
+        "getPanelBehavior",
+        "open",
+        "setOptions",
+        "setPanelBehavior",
+      ],
+      ["onClosed", "onOpened"],
+    ),
+    topSites: _unsupportedNamespace("topSites", ["get"]),
+    idle: _unsupportedNamespace(
+      "idle",
+      ["getAutoLockDelay", "queryState", "setDetectionInterval"],
+      ["onStateChanged"],
+    ),
+    sessions: _unsupportedNamespace(
+      "sessions",
+      [
+        "forgetClosedTab",
+        "forgetClosedWindow",
+        "getDevices",
+        "getRecentlyClosed",
+        "restore",
+      ],
+      ["onChanged"],
+    ),
+    webNavigation: _unsupportedNamespace(
+      "webNavigation",
+      ["getAllFrames", "getFrame"],
+      [
+        "onBeforeNavigate",
+        "onCommitted",
+        "onCompleted",
+        "onCreatedNavigationTarget",
+        "onDOMContentLoaded",
+        "onErrorOccurred",
+        "onHistoryStateUpdated",
+        "onReferenceFragmentUpdated",
+        "onTabReplaced",
+      ],
+    ),
+    webRequest: _unsupportedNamespace(
+      "webRequest",
+      ["filterResponseData", "handlerBehaviorChanged"],
+      [
+        "onAuthRequired",
+        "onBeforeRedirect",
+        "onBeforeRequest",
+        "onBeforeSendHeaders",
+        "onCompleted",
+        "onErrorOccurred",
+        "onHeadersReceived",
+        "onResponseStarted",
+        "onSendHeaders",
+      ],
+    ),
+    cookies: {
+      get: _unsupportedMethod("cookies.get"),
+      getAll: _unsupportedMethod("cookies.getAll"),
+      set: _unsupportedMethod("cookies.set"),
+      remove: _unsupportedMethod("cookies.remove"),
+      getAllCookieStores: _unsupportedMethod("cookies.getAllCookieStores"),
+      getPartitionKey: _unsupportedMethod("cookies.getPartitionKey"),
+      onChanged: _unsupportedEvent("cookies.onChanged"),
+    },
     tabs: {
-      query: async (queryInfo) => {
+      query: (queryInfo = {}, callback) => {
         _warn("chrome.tabs.query polyfill only returns current tab info.");
-        const dummyId = Math.floor(Math.random() * 1000) + 1;
-        return [
-          {
-            id: dummyId,
-            url: CURRENT_LOCATION,
-            active: true,
-            windowId: 1,
-            status: "complete",
-          },
-        ];
+        if (!queryInfo || typeof queryInfo !== "object") {
+          throw new TypeError("chrome.tabs.query requires a query object");
+        }
+        const supportedQueryKeys = new Set([
+          "active",
+          "currentWindow",
+          "highlighted",
+          "lastFocusedWindow",
+          "status",
+          "windowId",
+        ]);
+        const unsupportedQueryKey = Object.keys(queryInfo).find(
+          (key) => !supportedQueryKeys.has(key),
+        );
+        if (unsupportedQueryKey) {
+          throw _unsupportedApiError(
+            `tabs.query filter ${JSON.stringify(unsupportedQueryKey)}`,
+          );
+        }
+        const currentTab = {
+          id: currentTabId,
+          url: currentLocation,
+          active: true,
+          highlighted: true,
+          incognito: false,
+          windowId: 1,
+          status: "complete",
+        };
+        const isCompatibleQuery =
+          (!Object.prototype.hasOwnProperty.call(queryInfo, "active") ||
+            queryInfo.active === true) &&
+          (!Object.prototype.hasOwnProperty.call(queryInfo, "currentWindow") ||
+            queryInfo.currentWindow === true) &&
+          (!Object.prototype.hasOwnProperty.call(queryInfo, "highlighted") ||
+            queryInfo.highlighted === true) &&
+          (!Object.prototype.hasOwnProperty.call(
+            queryInfo,
+            "lastFocusedWindow",
+          ) ||
+            queryInfo.lastFocusedWindow === true) &&
+          (!Object.prototype.hasOwnProperty.call(queryInfo, "windowId") ||
+            queryInfo.windowId === 1) &&
+          (!Object.prototype.hasOwnProperty.call(queryInfo, "status") ||
+            queryInfo.status === "complete");
+        const promise = Promise.resolve(isCompatibleQuery ? [currentTab] : []);
+        return _withOptionalCallback(promise, callback, "tabs.query");
       },
-      create: async ({ url, active = true }) => {
+      get: (tabId, callback) => {
+        const promise =
+          tabId === currentTabId
+            ? Promise.resolve({
+                id: currentTabId,
+                url: currentLocation,
+                active: true,
+                highlighted: true,
+                incognito: false,
+                windowId: 1,
+                status: "complete",
+              })
+            : Promise.reject(
+                _unsupportedApiError(
+                  `tabs.get(${JSON.stringify(tabId)}): only the current tab is available`,
+                ),
+              );
+        return _withOptionalCallback(promise, callback, "tabs.get");
+      },
+      getCurrent: (callback) => {
+        const promise = Promise.resolve({
+          id: currentTabId,
+          url: currentLocation,
+          active: true,
+          highlighted: true,
+          incognito: false,
+          windowId: 1,
+          status: "complete",
+        });
+        return _withOptionalCallback(promise, callback, "tabs.getCurrent");
+      },
+      create: (createProperties, callback) => {
+        if (!createProperties || typeof createProperties !== "object") {
+          throw new TypeError(
+            "chrome.tabs.create requires a properties object",
+          );
+        }
+        const { url, active = true } = createProperties;
+        if (typeof url !== "string" || url.length === 0) {
+          throw new TypeError("chrome.tabs.create requires a non-empty URL");
+        }
         _log(`[Polyfill tabs.create] URL: ${url}`);
         if (typeof _openTab !== "function")
           throw new Error("_openTab not defined");
-        _openTab(url, active);
-        const dummyId = Math.floor(Math.random() * 1000) + 1001;
-        return Promise.resolve({
-          id: dummyId,
-          url: url,
+        const tabId = nextSyntheticTabId++;
+        const promise = Promise.resolve(_openTab(url, active)).then(() => ({
+          id: tabId,
+          url,
           active,
           windowId: 1,
-        });
+          status: "loading",
+        }));
+        return _withOptionalCallback(promise, callback, "tabs.create");
       },
-      sendMessage: async (tabId, message) => {
-        _warn(
-          `chrome.tabs.sendMessage polyfill (to tab ${tabId}) redirects to runtime.sendMessage (current context).`,
-        );
-        return chrome.runtime.sendMessage(message);
-      },
-      onActivated: createNoopListeners(),
-      onUpdated: createNoopListeners(),
-      onRemoved: createNoopListeners(),
-      onReplaced: createNoopListeners(),
-      onCreated: createNoopListeners(),
-      onMoved: createNoopListeners(),
-      onDetached: createNoopListeners(),
-      onAttached: createNoopListeners(),
+      captureVisibleTab: _unsupportedMethod("tabs.captureVisibleTab"),
+      connect: _unsupportedMethod("tabs.connect"),
+      detectLanguage: _unsupportedMethod("tabs.detectLanguage"),
+      discard: _unsupportedMethod("tabs.discard"),
+      duplicate: _unsupportedMethod("tabs.duplicate"),
+      executeScript: _unsupportedMethod("tabs.executeScript"),
+      group: _unsupportedMethod("tabs.group"),
+      getSelected: _unsupportedMethod("tabs.getSelected"),
+      getZoom: _unsupportedMethod("tabs.getZoom"),
+      getZoomSettings: _unsupportedMethod("tabs.getZoomSettings"),
+      goBack: _unsupportedMethod("tabs.goBack"),
+      goForward: _unsupportedMethod("tabs.goForward"),
+      highlight: _unsupportedMethod("tabs.highlight"),
+      insertCSS: _unsupportedMethod("tabs.insertCSS"),
+      move: _unsupportedMethod("tabs.move"),
+      print: _unsupportedMethod("tabs.print"),
+      printPreview: _unsupportedMethod("tabs.printPreview"),
+      reload: _unsupportedMethod("tabs.reload"),
+      remove: _unsupportedMethod("tabs.remove"),
+      removeCSS: _unsupportedMethod("tabs.removeCSS"),
+      saveAsPDF: _unsupportedMethod("tabs.saveAsPDF"),
+      sendMessage: _unsupportedMethod("tabs.sendMessage"),
+      setZoom: _unsupportedMethod("tabs.setZoom"),
+      setZoomSettings: _unsupportedMethod("tabs.setZoomSettings"),
+      toggleReaderMode: _unsupportedMethod("tabs.toggleReaderMode"),
+      ungroup: _unsupportedMethod("tabs.ungroup"),
+      update: _unsupportedMethod("tabs.update"),
+      onActivated: _unsupportedEvent("tabs.onActivated"),
+      onUpdated: _unsupportedEvent("tabs.onUpdated"),
+      onRemoved: _unsupportedEvent("tabs.onRemoved"),
+      onReplaced: _unsupportedEvent("tabs.onReplaced"),
+      onCreated: _unsupportedEvent("tabs.onCreated"),
+      onMoved: _unsupportedEvent("tabs.onMoved"),
+      onDetached: _unsupportedEvent("tabs.onDetached"),
+      onAttached: _unsupportedEvent("tabs.onAttached"),
+      onHighlighted: _unsupportedEvent("tabs.onHighlighted"),
+      onZoomChange: _unsupportedEvent("tabs.onZoomChange"),
+    },
+    downloads: {
+      download: _unsupportedMethod("downloads.download"),
+      cancel: _unsupportedMethod("downloads.cancel"),
+      acceptDanger: _unsupportedMethod("downloads.acceptDanger"),
+      drag: _unsupportedMethod("downloads.drag"),
+      erase: _unsupportedMethod("downloads.erase"),
+      getFileIcon: _unsupportedMethod("downloads.getFileIcon"),
+      open: _unsupportedMethod("downloads.open"),
+      pause: _unsupportedMethod("downloads.pause"),
+      removeFile: _unsupportedMethod("downloads.removeFile"),
+      resume: _unsupportedMethod("downloads.resume"),
+      search: _unsupportedMethod("downloads.search"),
+      setShelfEnabled: _unsupportedMethod("downloads.setShelfEnabled"),
+      setUiOptions: _unsupportedMethod("downloads.setUiOptions"),
+      show: _unsupportedMethod("downloads.show"),
+      showDefaultFolder: _unsupportedMethod("downloads.showDefaultFolder"),
+      onChanged: _unsupportedEvent("downloads.onChanged"),
+      onCreated: _unsupportedEvent("downloads.onCreated"),
+      onDeterminingFilename: _unsupportedEvent(
+        "downloads.onDeterminingFilename",
+      ),
+      onErased: _unsupportedEvent("downloads.onErased"),
     },
     windows: {
-      onFocusChanged: createNoopListeners(),
-      onCreated: createNoopListeners(),
-      onRemoved: createNoopListeners(),
-      onFocused: createNoopListeners(),
-      onFocus: createNoopListeners(),
-      onBlur: createNoopListeners(),
-      onFocused: createNoopListeners(),
+      create: _unsupportedMethod("windows.create"),
+      get: _unsupportedMethod("windows.get"),
+      getAll: _unsupportedMethod("windows.getAll"),
+      getCurrent: _unsupportedMethod("windows.getCurrent"),
+      getLastFocused: _unsupportedMethod("windows.getLastFocused"),
+      remove: _unsupportedMethod("windows.remove"),
+      update: _unsupportedMethod("windows.update"),
+      onFocusChanged: _unsupportedEvent("windows.onFocusChanged"),
+      onCreated: _unsupportedEvent("windows.onCreated"),
+      onRemoved: _unsupportedEvent("windows.onRemoved"),
     },
     notifications: {
-      create: async (notificationId, options) => {
-        try {
-          let id = notificationId;
-          let notificationOptions = options;
+      create: (notificationId, options, callback) => {
+        let id = notificationId;
+        let notificationOptions = options;
+        let completion = callback;
+        if (notificationId && typeof notificationId === "object") {
+          notificationOptions = notificationId;
+          completion = typeof options === "function" ? options : callback;
+          id = `notification_${nextSyntheticNotificationId++}`;
+        }
+        if (typeof id !== "string" || id.length === 0) {
+          throw new TypeError(
+            "notifications.create requires an ID or options object",
+          );
+        }
+        if (!notificationOptions || typeof notificationOptions !== "object") {
+          throw new TypeError("Notification options must be an object");
+        }
 
-          if (typeof notificationId === "object" && notificationId !== null) {
-            notificationOptions = notificationId;
-            id = "notification_" + Math.random().toString(36).substring(2, 15);
-          } else if (typeof notificationId === "string" && options) {
-            id = notificationId;
-            notificationOptions = options;
-          } else {
-            throw new Error("Invalid parameters for notifications.create");
-          }
-
-          if (!notificationOptions || typeof notificationOptions !== "object") {
-            throw new Error("Notification options must be an object");
-          }
-
-          const {
-            title,
-            message,
-            iconUrl,
-            type = "basic",
-          } = notificationOptions;
-
+        const promise = (async () => {
+          const { title, message, iconUrl } = notificationOptions;
           if (!title || !message) {
-            throw new Error("Notification must have title and message");
+            throw new TypeError("Notification must have title and message");
+          }
+          if (!("Notification" in window)) {
+            throw _unsupportedApiError("notifications.create");
           }
 
-          if ("Notification" in window) {
-            if (Notification.permission === "granted") {
-              const notification = new Notification(title, {
-                body: message,
-                icon: iconUrl,
-                tag: id,
-              });
+          let permission = Notification.permission;
+          if (permission === "default") {
+            permission = await Notification.requestPermission();
+          }
+          if (permission !== "granted") {
+            throw new Error("Notification permission was not granted");
+          }
 
-              _log(`[Notifications] Created notification: ${id}`);
-              return id;
-            } else if (Notification.permission === "default") {
-              const permission = await Notification.requestPermission();
-              if (permission === "granted") {
-                const notification = new Notification(title, {
-                  body: message,
-                  icon: iconUrl,
-                  tag: id,
-                });
-                _log(
-                  `[Notifications] Created notification after permission: ${id}`,
-                );
-                return id;
-              } else {
-                _warn("[Notifications] Permission denied for notifications");
-                return id;
-              }
-            } else {
-              _warn("[Notifications] Notifications are blocked");
-              return id;
+          const prior = notificationItems.get(id);
+          if (prior) prior.close();
+          const notification = new Notification(title, {
+            body: message,
+            icon: iconUrl,
+            tag: id,
+          });
+          notification.addEventListener?.("close", () => {
+            if (notificationItems.get(id) === notification) {
+              notificationItems.delete(id);
             }
-          } else {
-            _warn(
-              "[Notifications] Native notifications not supported, using console fallback",
-            );
-            _log(`[Notification] ${title}: ${message}`);
-            return id;
-          }
-        } catch (error) {
-          _error("[Notifications] Error creating notification:", error.message);
-          throw error;
-        }
+          });
+          notificationItems.set(id, notification);
+          return id;
+        })();
+        return _withOptionalCallback(
+          promise,
+          completion,
+          "notifications.create",
+        );
       },
-      clear: async (notificationId) => {
-        _log(`[Notifications] Clear notification: ${notificationId}`);
-        // For native notifications, there's no direct way to clear by ID
-        // This is a limitation of the Web Notifications API
-        return true;
+      clear: (notificationId, callback) => {
+        const promise = Promise.resolve().then(() => {
+          const notification = notificationItems.get(notificationId);
+          if (!notification) return false;
+          notificationItems.delete(notificationId);
+          notification.close();
+          return true;
+        });
+        return _withOptionalCallback(promise, callback, "notifications.clear");
       },
-      getAll: async () => {
-        _warn("[Notifications] getAll not fully supported in polyfill");
-        return {};
+      getAll: (callback) => {
+        const promise = Promise.resolve(
+          Object.fromEntries(
+            [...notificationItems.keys()].map((id) => [id, true]),
+          ),
+        );
+        return _withOptionalCallback(promise, callback, "notifications.getAll");
       },
-      getPermissionLevel: async () => {
-        if ("Notification" in window) {
-          const permission = Notification.permission;
-          return { level: permission === "granted" ? "granted" : "denied" };
-        }
-        return { level: "denied" };
+      getPermissionLevel: (callback) => {
+        const level =
+          "Notification" in window && Notification.permission === "granted"
+            ? "granted"
+            : "denied";
+        return _withOptionalCallback(
+          Promise.resolve(level),
+          callback,
+          "notifications.getPermissionLevel",
+        );
       },
+      update: _unsupportedMethod("notifications.update"),
+      onButtonClicked: _unsupportedEvent("notifications.onButtonClicked"),
+      onClicked: _unsupportedEvent("notifications.onClicked"),
+      onClosed: _unsupportedEvent("notifications.onClosed"),
+      onPermissionLevelChanged: _unsupportedEvent(
+        "notifications.onPermissionLevelChanged",
+      ),
+      onShown: _unsupportedEvent("notifications.onShown"),
     },
     contextMenus: {
       create: (createProperties, callback) => {
@@ -775,19 +1115,13 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
           }
 
           const { id, title, contexts = ["page"], onclick } = createProperties;
-          const menuId =
-            id || `menu_${Math.random().toString(36).substring(2, 15)}`;
+          const menuId = id || `menu_${nextSyntheticMenuId++}`;
 
           if (!title || typeof title !== "string") {
             throw new Error("Context menu must have a title");
           }
 
-          // Store menu items for potential use
-          if (!window._polyfillContextMenus) {
-            window._polyfillContextMenus = new Map();
-          }
-
-          window._polyfillContextMenus.set(menuId, {
+          contextMenuItems.set(menuId, {
             id: menuId,
             title,
             contexts,
@@ -802,13 +1136,28 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
           // Try to register a menu command as fallback
           if (typeof _registerMenuCommand === "function") {
             try {
-              _registerMenuCommand(
-                title,
-                onclick ||
-                  (() => {
-                    _log(`Context menu clicked: ${title}`);
-                  }),
-              );
+              _registerMenuCommand(title, () => {
+                const currentItem = contextMenuItems.get(menuId);
+                if (!currentItem || currentItem.enabled === false) return;
+                const info = {
+                  menuItemId: menuId,
+                  pageUrl: currentLocation,
+                };
+                const tab = {
+                  id: currentTabId,
+                  url: currentLocation,
+                  active: true,
+                  windowId: 1,
+                };
+                try {
+                  currentItem.onclick?.(info, tab);
+                  for (const listener of [...contextMenuClickListeners]) {
+                    listener(info, tab);
+                  }
+                } catch (error) {
+                  _error("Context-menu callback failed:", error);
+                }
+              });
             } catch (e) {
               _warn(
                 "[ContextMenus] Failed to register as menu command:",
@@ -832,14 +1181,11 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
       },
       update: (id, updateProperties, callback) => {
         try {
-          if (
-            !window._polyfillContextMenus ||
-            !window._polyfillContextMenus.has(id)
-          ) {
+          if (!contextMenuItems.has(id)) {
             throw new Error(`Context menu item not found: ${id}`);
           }
 
-          const menuItem = window._polyfillContextMenus.get(id);
+          const menuItem = contextMenuItems.get(id);
           Object.assign(menuItem, updateProperties);
 
           _log(`[ContextMenus] Updated context menu item: ${id}`);
@@ -856,11 +1202,8 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
       },
       remove: (menuItemId, callback) => {
         try {
-          if (
-            window._polyfillContextMenus &&
-            window._polyfillContextMenus.has(menuItemId)
-          ) {
-            window._polyfillContextMenus.delete(menuItemId);
+          if (contextMenuItems.has(menuItemId)) {
+            contextMenuItems.delete(menuItemId);
             _log(`[ContextMenus] Removed context menu item: ${menuItemId}`);
           } else {
             _warn(
@@ -880,11 +1223,9 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
       },
       removeAll: (callback) => {
         try {
-          if (window._polyfillContextMenus) {
-            const count = window._polyfillContextMenus.size;
-            window._polyfillContextMenus.clear();
-            _log(`[ContextMenus] Removed all ${count} context menu items`);
-          }
+          const count = contextMenuItems.size;
+          contextMenuItems.clear();
+          _log(`[ContextMenus] Removed all ${count} context menu items`);
 
           if (callback && typeof callback === "function") {
             setTimeout(() => callback(), 0);
@@ -899,19 +1240,20 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
           }
         }
       },
+      refresh: _unsupportedMethod("contextMenus.refresh"),
+      onHidden: _unsupportedEvent("contextMenus.onHidden"),
+      onShown: _unsupportedEvent("contextMenus.onShown"),
       onClicked: {
         addListener: (callback) => {
-          if (!window._polyfillContextMenuListeners) {
-            window._polyfillContextMenuListeners = new Set();
-          }
-          window._polyfillContextMenuListeners.add(callback);
+          contextMenuClickListeners.add(callback);
           _log("[ContextMenus] Added click listener");
         },
         removeListener: (callback) => {
-          if (window._polyfillContextMenuListeners) {
-            window._polyfillContextMenuListeners.delete(callback);
-            _log("[ContextMenus] Removed click listener");
-          }
+          contextMenuClickListeners.delete(callback);
+          _log("[ContextMenus] Removed click listener");
+        },
+        hasListener: (callback) => {
+          return contextMenuClickListeners.has(callback);
         },
       },
     },
@@ -948,52 +1290,53 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
   );
 
   // Alias browser to chrome for common Firefox pattern
-  const browser = new Proxy(chrome, loggingProxyHandler);
+  const browser = new Proxy(chrome, loggingProxyHandler("browser"));
 
   const oldGlobalThis = globalThis;
   const oldWindow = window;
   const oldSelf = self;
   const oldGlobal = globalThis;
-  const __globalsStorage = {};
+  const __globalsStorage = Object.create(null);
 
-  const TO_MODIFY = [oldGlobalThis, oldWindow, oldSelf, oldGlobal];
   const set = (k, v) => {
     __globalsStorage[k] = v;
-    TO_MODIFY.forEach((target) => {
-      target[k] = v;
-    });
   };
   const proxyHandler = {
     get(target, key, receiver) {
-      const fns = [
-        () => __globalsStorage[key],
-        () => Reflect.get(target, key, target),
-        () => target[key],
-      ];
-      const out = fns
-        .map((f) => {
-          try {
-            let out = f();
-            return out;
-          } catch (e) {
-            return undefined;
-          }
-        })
-        .find((f) => f !== undefined);
-      if (typeof out === "function") {
-        return out.bind(target);
+      if (key === Symbol.unscopables) return undefined;
+      if (Object.prototype.hasOwnProperty.call(__globalsStorage, key)) {
+        return __globalsStorage[key];
       }
-      return out;
+      try {
+        const out = Reflect.get(oldGlobalThis, key, oldGlobalThis);
+        if (typeof out !== "function") return out;
+        // Binding a constructor strips its static API (for example Object.keys
+        // and Array.isArray). Keep constructor-like globals intact; bind true
+        // window methods so Web IDL receiver checks see the real global.
+        return Object.prototype.hasOwnProperty.call(out, "prototype")
+          ? out
+          : out.bind(oldGlobalThis);
+      } catch (e) {
+        return undefined;
+      }
     },
     set(target, key, value, receiver) {
       try {
         tc(() => _log(`[${contextType}] Setting ${key} to ${value}`));
+        if (
+          typeof key === "string" &&
+          (key === "location" ||
+            key === "name" ||
+            (key.startsWith("on") && Reflect.has(oldWindow, key)))
+        ) {
+          return Reflect.set(oldWindow, key, value, oldWindow);
+        }
         set(key, value);
-        return Reflect.set(target, key, value, receiver);
+        return true;
       } catch (e) {
         _error("Error setting", key, value, e);
         try {
-          target[key] = value;
+          set(key, value);
           return true;
         } catch (e) {
           _error("Error setting", key, value, e);
@@ -1001,13 +1344,21 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
         return false;
       }
     },
+    deleteProperty(target, key) {
+      return Reflect.deleteProperty(__globalsStorage, key);
+    },
     has(target, key) {
       try {
-        return key in __globalsStorage || key in target;
+        return (
+          key !== Symbol.unscopables &&
+          (Object.prototype.hasOwnProperty.call(__globalsStorage, key) ||
+            Reflect.has(oldGlobalThis, key) ||
+            Reflect.has(oldWindow, key))
+        );
       } catch (e) {
         _error("Error has", key, e);
         try {
-          return key in __globalsStorage || key in target;
+          return false;
         } catch (e) {
           _error("Error has", key, e);
         }
@@ -1024,13 +1375,15 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
             value: __globalsStorage[key],
           };
         }
-        // fall back to the real globalThis
-        const desc = Reflect.getOwnPropertyDescriptor(target, key);
-        // ensure it's configurable so the with‑scope binding logic can override it
-        if (desc && !desc.configurable) {
-          desc.configurable = true;
+        if (Reflect.has(oldGlobalThis, key) || Reflect.has(oldWindow, key)) {
+          return {
+            configurable: true,
+            enumerable: true,
+            writable: true,
+            value: proxyHandler.get(target, key, proxyGlobalThis),
+          };
         }
-        return desc;
+        return undefined;
       } catch (e) {
         _error("Error getOwnPropertyDescriptor", key, e);
         return {
@@ -1040,6 +1393,16 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
           value: undefined,
         };
       }
+    },
+
+    ownKeys() {
+      return [
+        ...new Set([
+          ...Reflect.ownKeys(oldGlobalThis),
+          ...Reflect.ownKeys(oldWindow),
+          ...Reflect.ownKeys(__globalsStorage),
+        ]),
+      ];
     },
 
     defineProperty(target, key, descriptor) {
@@ -1064,12 +1427,17 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
             set: descriptor.set,
           });
 
-          return Reflect.defineProperty(target, key, normalized);
+          Object.defineProperty(__globalsStorage, key, normalized);
+          return true;
         }
 
         // Data descriptor path
         set(key, descriptor.value);
-        return Reflect.defineProperty(target, key, descriptor);
+        Object.defineProperty(__globalsStorage, key, {
+          ...descriptor,
+          configurable: true,
+        });
+        return true;
       } catch (e) {
         _error("Error defineProperty", key, descriptor, e);
         return false;
@@ -1078,10 +1446,34 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
   };
 
   // Create proxies once proxyHandler is defined
-  const proxyWindow = new Proxy(oldWindow, proxyHandler);
-  const proxyGlobalThis = new Proxy(oldGlobalThis, proxyHandler);
-  const proxyGlobal = new Proxy(oldGlobal, proxyHandler);
-  const proxySelf = new Proxy(oldSelf, proxyHandler);
+  // Use an invariant-free target instead of proxying Window directly. This
+  // keeps converted globals inside the extension context and avoids mutating
+  // the userscript manager's shared isolated world.
+  const proxyGlobalThis = new Proxy(
+    Object.create(Object.getPrototypeOf(oldWindow) || null),
+    proxyHandler,
+  );
+  const proxyWindow = proxyGlobalThis;
+  const proxyGlobal = proxyGlobalThis;
+  const proxySelf = proxyGlobalThis;
+  const proxyDocument = new Proxy(oldWindow.document, {
+    get(target, key) {
+      if (key === "defaultView") return proxyGlobalThis;
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  let proxyTop = oldWindow.top;
+  let proxyParent = oldWindow.parent;
+  let proxyFrames = oldWindow.frames;
+  try {
+    if (proxyTop === oldWindow) proxyTop = proxyGlobalThis;
+    if (proxyParent === oldWindow) proxyParent = proxyGlobalThis;
+    if (proxyFrames === oldWindow) proxyFrames = proxyGlobalThis;
+  } catch {
+    // Cross-origin WindowProxy values remain opaque native references.
+  }
 
   // Seed storage with core globals so lookups succeed inside `with` blocks
   Object.assign(__globalsStorage, {
@@ -1091,7 +1483,11 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
     globalThis: proxyGlobalThis,
     global: proxyGlobal,
     self: proxySelf,
-    document: oldWindow.document,
+    document: proxyDocument,
+    top: proxyTop,
+    parent: proxyParent,
+    frames: proxyFrames,
+    fetch: _fetch,
   });
 
   const __globals = {
@@ -1110,7 +1506,7 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
   __globals.amd = undefined;
   __globals.define = undefined;
   __globals.importScripts = (...args) => {
-    _log("importScripts", args);
+    throw _unsupportedApiError(`importScripts(${args.length} argument(s))`);
   };
 
   return __globals;

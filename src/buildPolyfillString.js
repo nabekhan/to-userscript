@@ -40,10 +40,6 @@ ${assetsHelperFunctions}
 ${polyfillTemplate
   .replaceAll("{{IS_IFRAME}}", target === "postmessage" ? "true" : "false")
   .replaceAll("{{SCRIPT_ID}}", manifest._id)}
-
-if (typeof window !== 'undefined') {
-    window.buildPolyfill = buildPolyfill;
-}
 `;
 
   return combinedPolyfillString;
