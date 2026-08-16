@@ -164,10 +164,11 @@ Dislike's count and ratio-bar slice against routed APIs (6/6). Negative Dark
 Reader and uBlock Origin smokes confirm that blocked conversions do not
 masquerade as working browser-level extensions.
 
-A separate 21/21 local pipeline feeds the exact pinned JSON Formatter,
-uBlacklist, and Video Speed Controller ZIPs through the visible browser app,
-captures its `.user.js` and report downloads, and executes those exact
-downloads in all three Playwright engines. See
+A separate 21/21 pipeline feeds the exact pinned JSON Formatter, uBlacklist,
+and Video Speed Controller ZIPs through the visible browser app, captures its
+`.user.js` and report downloads, and executes those exact downloads in all
+three Playwright engines. It passes against both the local preview and the
+deployed GitHub Pages converter. See
 [`tests/corpus/README.md`](tests/corpus/README.md) for the exact commands and
 scope boundaries.
 

@@ -137,10 +137,10 @@ The Dark Reader/uBlock Origin suite is deliberately negative: it checks that
 blocked conversions remain visibly blocked and do not falsely appear to
 provide their defining browser-level behavior.
 
-The browser-UI pipeline is a separate 21/21 local acceptance suite. Its setup
+The browser-UI pipeline is a separate 21/21 acceptance suite. Its setup
 project selects the exact pinned JSON Formatter, uBlacklist, and Video Speed
 Controller archives in the visible converter, downloads both artifacts, and
 then runs the exact downloaded userscripts in all three engines. Set
 `TO_USERSCRIPT_WEB_URL=https://nabekhan.github.io/to-userscript/` to exercise
-the deployed Pages build; that hosted run must be repeated after the commit
-under test has actually deployed.
+the deployed Pages build. Both the local preview and the deployed build from
+commit `13f4011` passed the complete suite.

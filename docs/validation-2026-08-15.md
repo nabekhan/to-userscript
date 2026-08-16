@@ -6,22 +6,22 @@ Quoid Userscripts; Tampermonkey testing is observation-only.
 
 ## Automated checks
 
-| Check                               | Result                                                                          |
-| ----------------------------------- | ------------------------------------------------------------------------------- |
-| Vitest unit and contract suite      | 26 files, 312 tests passed                                                      |
-| Generated-runtime manager emulation | 21/21 passed: 7 each in Playwright Chromium, Firefox, and WebKit                |
-| Local web UI                        | 3/3 passed: conversion and both downloads in Chromium, Firefox, and WebKit      |
-| Visible UI to exact runtime         | 21/21 passed locally for JSON Formatter, uBlacklist, and Video Speed Controller |
-| Vite production build               | Passed                                                                          |
-| npm dependency audit                | 0 known vulnerabilities                                                         |
+| Check                               | Result                                                                     |
+| ----------------------------------- | -------------------------------------------------------------------------- |
+| Vitest unit and contract suite      | 26 files, 312 tests passed                                                 |
+| Generated-runtime manager emulation | 21/21 passed: 7 each in Playwright Chromium, Firefox, and WebKit           |
+| Local web UI                        | 3/3 passed: conversion and both downloads in Chromium, Firefox, and WebKit |
+| Visible UI to exact runtime         | 21/21 passed locally and on deployed Pages at commit `13f4011`             |
+| Vite production build               | Passed                                                                     |
+| npm dependency audit                | 0 known vulnerabilities                                                    |
 
 The Playwright projects are engine coverage. In particular, Playwright WebKit
 is not branded Safari and does not load the installed Userscripts extension.
 The 21-case UI pipeline drives the visible converter, captures its exact
 `.user.js` and compatibility-report downloads, and then executes the downloaded
 userscript—not a separately generated substitute—in each runtime project. The
-deployed Pages URL requires the same suite to be rerun after the final commit
-has deployed; that hosted recheck is not folded into this local result.
+same complete suite passed against the deployed GitHub Pages build from commit
+`13f4011` after its deployment workflow completed successfully.
 
 ## Actual Safari and Quoid
 

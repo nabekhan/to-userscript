@@ -143,11 +143,11 @@ cannot be mistaken for working browser-level extensions. These tests cover
 only stated foreground/degradation behavior; every complete real-extension
 report remains blocked.
 
-A separate browser-app acceptance suite passes 21/21 locally: it selects the
+A separate browser-app acceptance suite passes 21/21 locally and against the
+deployed GitHub Pages build from commit `13f4011`: it selects the
 pinned JSON Formatter, uBlacklist, and Video Speed Controller archives through
 the visible UI, captures both downloads, and runs each exact downloaded
-userscript in Chromium, Firefox, and WebKit. The deployed GitHub Pages URL must
-be revalidated with that same suite after the final push.
+userscript in Chromium, Firefox, and WebKit.
 
 Return YouTube Dislike also defines the packaged-resource loss policy. Its
 official Chrome ZIP declares `menu-fixer.js` and `ryd.script.js` but contains
