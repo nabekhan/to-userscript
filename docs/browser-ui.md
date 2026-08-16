@@ -73,7 +73,8 @@ The opt-in real-app pipeline goes beyond the build and basic fixture. A setup
 project selects the checksum-pinned JSON Formatter 2.2.0, uBlacklist 10.0.2,
 and Video Speed Controller 0.11.1 archives through the visible UI and captures
 both downloads. Chromium, Firefox, and WebKit runtime projects then execute the
-exact downloaded userscripts under the narrow Quoid emulator. The local run is
+exact downloaded userscripts under the narrow Quoid emulator. The local preview
+and the deployed GitHub Pages build from product commit `13f4011` each passed
 21/21:
 
 ```bash
@@ -90,10 +91,12 @@ npx playwright test --config tests/real-apps/browser-ui/playwright.config.js
 ```
 
 That deployed run is meaningful only after the commit under test has finished
-deploying. Playwright WebKit remains engine coverage; neither this pipeline nor
-the basic UI suite loads Safari's installed Userscripts manager. The recorded
-native Safari result therefore retains the exact-artifact boundary described
-in [`validation-2026-08-15.md`](validation-2026-08-15.md).
+deploying. The recorded hosted run followed a successful Pages workflow and
+executed the userscripts downloaded from the public URL, rather than locally
+substituted artifacts. Playwright WebKit remains engine coverage; neither this
+pipeline nor the basic UI suite loads Safari's installed Userscripts manager.
+The recorded native Safari result therefore retains the exact-artifact boundary
+described in [`validation-2026-08-15.md`](validation-2026-08-15.md).
 
 The repository's `pages.yml` workflow performs `npm ci` and the same
 `npm run web:build` on pushes to `main` and the compatibility-overhaul branch,

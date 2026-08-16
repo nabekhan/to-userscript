@@ -36,7 +36,8 @@ npm run test:web:e2e
 
 The static build is written to `dist/web`. See
 [`docs/browser-ui.md`](docs/browser-ui.md) for archive limits and deployment
-details.
+details. GitHub Pages rebuilds and deploys the browser app on every push to
+`main` or `codex/compatibility-overhaul`.
 
 ## CLI
 
