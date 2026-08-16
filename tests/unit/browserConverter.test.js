@@ -316,11 +316,6 @@ describe("browser conversion core", () => {
       /Could not inline.*missing\.png/,
     ],
     [
-      "an exact web-accessible resource",
-      () => fixtureFiles({ web_accessible_resources: ["missing.txt"] }),
-      /Declared web-accessible resource was not found/,
-    ],
-    [
       "a declared options page",
       () => fixtureFiles({ options_page: "missing.html" }),
       /declared options page/,
@@ -333,6 +328,55 @@ describe("browser conversion core", () => {
       ).rejects.toThrow(message);
     },
   );
+
+  it("omits safe missing exact web-accessible resources with report evidence", async () => {
+    const files = fixtureFiles({
+      web_accessible_resources: [
+        { resources: ["z-missing.js", "/a-missing.js", "z-missing.js"] },
+      ],
+    });
+
+    const result = await converter.convertBrowserExtension({ files });
+    const finding = result.compatibility.findings.find(
+      ({ capability }) => capability === "webAccessibleResources",
+    );
+
+    expect(result.stats.bundledAssets).toBe(0);
+    expect(
+      finding.evidence
+        .filter(({ kind }) => kind === "missing-packaged-resource")
+        .map(({ value }) => value),
+    ).toEqual(["a-missing.js", "z-missing.js"]);
+    expect(finding.description).toContain(
+      'Missing declared packaged web-accessible resources were omitted: "a-missing.js", "z-missing.js".',
+    );
+    expect(finding.description).toContain(
+      "relative URL that may resolve against the current page origin",
+    );
+    expect(result.warnings.join("\n")).toMatch(
+      /partial: webAccessibleResources[\s\S]*"a-missing\.js", "z-missing\.js"/,
+    );
+    expect(result.report.compatibility).toBe(result.compatibility);
+    expect(result.userscript).toContain("missing-packaged-resource");
+  });
+
+  it("keeps unsafe and non-file web-accessible resources fatal", async () => {
+    await expect(
+      converter.convertBrowserExtension({
+        files: fixtureFiles({
+          web_accessible_resources: ["../outside.txt"],
+        }),
+      }),
+    ).rejects.toMatchObject({ code: "ERR_UNSAFE_EXTENSION_PATH" });
+
+    await expect(
+      converter.convertBrowserExtension({
+        files: fixtureFiles({ web_accessible_resources: ["assets"] }, [
+          { name: "assets/child.txt", data: "not a regular file target" },
+        ]),
+      }),
+    ).rejects.toThrow(/not a regular file/);
+  });
 
   it("processes web-accessible resources when popup and options share a page", async () => {
     const files = fixtureFiles(

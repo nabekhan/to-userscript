@@ -18,7 +18,8 @@ import {
   normalizePath,
 } from "./primitives.js";
 
-const { analyzeCapabilities } = capabilityAnalyzerModule;
+const { analyzeCapabilities, annotateMissingWebAccessibleResources } =
+  capabilityAnalyzerModule;
 const { createExtensionIdentity } = extensionIdentityModule;
 const { normalizeManifestResourcePath, resolveExtensionReferencePath } =
   extensionReferenceModule;
@@ -396,6 +397,7 @@ class BrowserAssetBuilder {
     this.warnings = warnings;
     this.assets = {};
     this.processing = new Set();
+    this.missingWebAccessibleResources = [];
   }
 
   extractReferences(content, type) {
@@ -512,19 +514,34 @@ class BrowserAssetBuilder {
       else if (Array.isArray(resource?.resources))
         patterns.push(...resource.resources);
     }
-    for (const pattern of patterns) {
-      if (!pattern.includes("*")) {
-        try {
-          resolveReference(this.files, pattern);
-        } catch (error) {
-          throw new Error(
-            `Declared web-accessible resource was not found: ${pattern} (${error.message})`,
-          );
-        }
-      }
-    }
     const normalizedPatterns = patterns.map(normalizeManifestResourcePath);
-    const matchingPaths = [...this.files.keys()].filter((filePath) =>
+    const packagedPaths = [...this.files.keys()];
+    const missingExactResources = [];
+    for (const normalizedPattern of normalizedPatterns) {
+      if (
+        normalizedPattern.includes("*") ||
+        this.files.has(normalizedPattern)
+      ) {
+        continue;
+      }
+      if (
+        packagedPaths.some((filePath) =>
+          filePath.startsWith(`${normalizedPattern}/`),
+        )
+      ) {
+        throw new Error(
+          `Declared web-accessible resource is not a regular file: ${normalizedPattern}`,
+        );
+      }
+      missingExactResources.push(normalizedPattern);
+    }
+    this.missingWebAccessibleResources = [
+      ...new Set([
+        ...this.missingWebAccessibleResources,
+        ...missingExactResources,
+      ]),
+    ].sort((left, right) => left.localeCompare(right));
+    const matchingPaths = packagedPaths.filter((filePath) =>
       normalizedPatterns.some((pattern) => matchGlobPattern(pattern, filePath)),
     );
     for (const filePath of matchingPaths) {
@@ -567,7 +584,12 @@ class BrowserAssetBuilder {
       popupPagePath = await this.addPage(manifest, "popup");
     }
     await this.addWebAccessibleResources(manifest);
-    return { assetsMap: this.assets, optionsPagePath, popupPagePath };
+    return {
+      assetsMap: this.assets,
+      optionsPagePath,
+      popupPagePath,
+      missingWebAccessibleResources: [...this.missingWebAccessibleResources],
+    };
   }
 }
 
@@ -885,6 +907,10 @@ export async function convertBrowserExtension({
     }
   }
   const assets = await assetBuilder.build(manifest);
+  annotateMissingWebAccessibleResources(
+    compatibility,
+    assets.missingWebAccessibleResources,
+  );
   const icon = iconDataUrl(manifest, files, warnings);
   const requiredGmGrants = deriveRequiredGmGrants(
     manifest,

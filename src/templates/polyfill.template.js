@@ -103,14 +103,15 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
   if (!TO_USERSCRIPT_STORAGE_CHANGE_LISTENERS.has(storageListenerKey)) {
     TO_USERSCRIPT_STORAGE_CHANGE_LISTENERS.set(storageListenerKey, new Set());
   }
-  const storageChangeListeners =
+  const storageChangeDispatchListeners =
     TO_USERSCRIPT_STORAGE_CHANGE_LISTENERS.get(storageListenerKey);
+  const storageGlobalChangeWrappers = new Map();
   const contextMenuItems = new Map();
   const contextMenuClickListeners = new Set();
   const notificationItems = new Map();
   function broadcastStorageChange(changes, areaName) {
     if (Object.keys(changes).length === 0) return;
-    storageChangeListeners.forEach((listener) => {
+    storageChangeDispatchListeners.forEach((listener) => {
       try {
         listener(changes, areaName);
       } catch (error) {
@@ -252,6 +253,7 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
   }
 
   function _createStorageArea(areaName) {
+    const areaChangeWrappers = new Map();
     return {
       get(keys, callback) {
         const promise = Promise.resolve().then(() =>
@@ -316,6 +318,31 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
           broadcastStorageChange(changes, areaName);
         })();
         return _withStorageCallback(promise, callback);
+      },
+      // Modern WebExtension engines also expose onChanged on each
+      // StorageArea. Reuse the extension-wide change bus, but preserve the
+      // narrower one-argument callback contract and filter other areas.
+      onChanged: {
+        addListener(callback) {
+          if (areaChangeWrappers.has(callback)) return;
+          const wrapper = (changes, changedAreaName) => {
+            if (changedAreaName === areaName) callback(changes);
+          };
+          areaChangeWrappers.set(callback, wrapper);
+          storageChangeDispatchListeners.add(wrapper);
+        },
+        removeListener(callback) {
+          const wrapper = areaChangeWrappers.get(callback);
+          if (!wrapper) return;
+          areaChangeWrappers.delete(callback);
+          storageChangeDispatchListeners.delete(wrapper);
+        },
+        hasListener(callback) {
+          return areaChangeWrappers.has(callback);
+        },
+        hasListeners() {
+          return areaChangeWrappers.size > 0;
+        },
       },
       // GM storage does not expose manager-level byte accounting, and its
       // serialization overhead is implementation-dependent. Returning a
@@ -556,16 +583,22 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
       sync: _createStorageArea("sync"),
       onChanged: {
         addListener(callback) {
-          storageChangeListeners.add(callback);
+          if (storageGlobalChangeWrappers.has(callback)) return;
+          const wrapper = (changes, areaName) => callback(changes, areaName);
+          storageGlobalChangeWrappers.set(callback, wrapper);
+          storageChangeDispatchListeners.add(wrapper);
         },
         removeListener(callback) {
-          storageChangeListeners.delete(callback);
+          const wrapper = storageGlobalChangeWrappers.get(callback);
+          if (!wrapper) return;
+          storageGlobalChangeWrappers.delete(callback);
+          storageChangeDispatchListeners.delete(wrapper);
         },
         hasListener(callback) {
-          return storageChangeListeners.has(callback);
+          return storageGlobalChangeWrappers.has(callback);
         },
         hasListeners() {
-          return storageChangeListeners.size > 0;
+          return storageGlobalChangeWrappers.size > 0;
         },
       },
       managed: _createUnsupportedStorageArea("managed"),
@@ -1456,13 +1489,43 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
   const proxyWindow = proxyGlobalThis;
   const proxyGlobal = proxyGlobalThis;
   const proxySelf = proxyGlobalThis;
-  const proxyDocument = new Proxy(oldWindow.document, {
-    get(target, key) {
-      if (key === "defaultView") return proxyGlobalThis;
-      const value = Reflect.get(target, key, target);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
+
+  // Preserve native idle scheduling where the browser provides it. Older
+  // engines (including the Playwright WebKit build used in local coverage)
+  // need an extension-global fallback for converted sources that assume the
+  // API exists. The fallback is intentionally approximate: it provides the
+  // callback contract and cancellation without claiming a real idle period.
+  const hasNativeIdleCallbackPair =
+    typeof oldWindow.requestIdleCallback === "function" &&
+    typeof oldWindow.cancelIdleCallback === "function";
+  const extensionRequestIdleCallback = hasNativeIdleCallbackPair
+    ? oldWindow.requestIdleCallback.bind(oldWindow)
+    : (callback, options = {}) => {
+        if (typeof callback !== "function") {
+          throw new TypeError("requestIdleCallback requires a callback");
+        }
+        const scheduledAt = Date.now();
+        const requestedTimeout = Number(options?.timeout);
+        const timeout = Number.isFinite(requestedTimeout)
+          ? Math.max(0, requestedTimeout)
+          : null;
+        return setTimeout(
+          () => {
+            const callbackStartedAt = Date.now();
+            callback({
+              didTimeout:
+                timeout !== null && callbackStartedAt - scheduledAt >= timeout,
+              timeRemaining() {
+                return Math.max(0, 50 - (Date.now() - callbackStartedAt));
+              },
+            });
+          },
+          timeout === 0 ? 0 : 1,
+        );
+      };
+  const extensionCancelIdleCallback = hasNativeIdleCallbackPair
+    ? oldWindow.cancelIdleCallback.bind(oldWindow)
+    : (callbackId) => clearTimeout(callbackId);
 
   let proxyTop = oldWindow.top;
   let proxyParent = oldWindow.parent;
@@ -1483,11 +1546,18 @@ function buildPolyfill({ isBackground = false, isOtherPage = false } = {}) {
     globalThis: proxyGlobalThis,
     global: proxyGlobal,
     self: proxySelf,
-    document: proxyDocument,
+    // DOM platform objects rely on native identity and internal receiver slots.
+    // Proxying Document breaks brand checks such as
+    // MutationObserver.observe(document) and setters such as
+    // document.adoptedStyleSheets. Keep extension globals isolated in the
+    // proxy while exposing the manager realm's native Document unchanged.
+    document: oldWindow.document,
     top: proxyTop,
     parent: proxyParent,
     frames: proxyFrames,
     fetch: _fetch,
+    requestIdleCallback: extensionRequestIdleCallback,
+    cancelIdleCallback: extensionCancelIdleCallback,
   });
 
   const __globals = {

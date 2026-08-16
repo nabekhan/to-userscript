@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Return YouTube Dislike runtime fixture</title>
+    <style>
+      body {
+        margin: 24px;
+        color: #0f0f0f;
+        background: #fff;
+        font:
+          16px/1.4 Arial,
+          sans-serif;
+      }
+
+      #top-level-buttons-computed {
+        display: flex;
+        width: 400px;
+        height: 60px;
+      }
+
+      ytd-segmented-like-dislike-button-renderer {
+        display: flex;
+        width: 240px;
+        height: 50px;
+      }
+
+      #segmented-like-button,
+      #segmented-dislike-button {
+        display: block;
+        width: 120px;
+        height: 44px;
+      }
+
+      button {
+        display: flex;
+        width: 110px;
+        height: 40px;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .yt-spec-button-shape-next__button-text-content {
+        display: inline-block;
+      }
+    </style>
+  </head>
+  <body>
+    <!--
+      This is the narrow YouTube DOM contract read by RYD 4.0.4. The fixture
+      does not implement RYD behavior: the converted upstream content script
+      must fetch votes, create the dislike text node, and append the rate bar.
+    -->
+    <ytd-watch-flexy video-id="dQw4w9WgXcQ">
+      <div id="primary">
+        <div id="top-row">
+          <div id="actions">
+            <div id="actions-inner">
+              <div id="menu-container">
+                <div id="top-level-buttons-computed">
+                  <ytd-segmented-like-dislike-button-renderer>
+                    <div id="segmented-like-button">
+                      <button aria-label="1,234 likes" aria-pressed="false">
+                        <span
+                          class="yt-spec-button-shape-next__button-text-content"
+                        >
+                          <span role="text">1.2K</span>
+                        </span>
+                      </button>
+                    </div>
+                    <div id="segmented-dislike-button">
+                      <button
+                        aria-label="Dislike"
+                        aria-pressed="false"
+                      ></button>
+                    </div>
+                  </ytd-segmented-like-dislike-button-renderer>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </ytd-watch-flexy>
+  </body>
+</html>

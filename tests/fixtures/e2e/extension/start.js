@@ -1,4 +1,4 @@
-const fixturePage = document.defaultView;
+const fixturePage = window;
 const fixtureStateAttribute = "data-to-userscript-fixture-state";
 const readFixtureState = () => {
   try {
@@ -21,6 +21,25 @@ fixtureState.events = fixtureState.events || [];
 fixtureState.storageEvents = [];
 fixtureState.events.push(`content-start:${document.readyState}`);
 fixtureState.startCount = (fixtureState.startCount || 0) + 1;
+fixtureState.nativeDocumentDefaultView =
+  document.defaultView !== fixturePage &&
+  document.defaultView.document === document;
+
+try {
+  const observer = new MutationObserver(() => {});
+  observer.observe(document, { childList: true });
+  observer.disconnect();
+  fixtureState.documentNodeBrandCheck = true;
+} catch {
+  fixtureState.documentNodeBrandCheck = false;
+}
+
+try {
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets];
+  fixtureState.documentReceiverCheck = true;
+} catch {
+  fixtureState.documentReceiverCheck = false;
+}
 
 // Deliberately exercise the isolated extension global. The page-side test
 // must observe behavior through the DOM channel, not through a leaked global.

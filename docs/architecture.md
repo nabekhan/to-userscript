@@ -51,9 +51,10 @@ This design decouples the WebExtension API polyfill from the underlying executio
 The tool constructs a `chrome` and `browser` object that mimics the real WebExtension APIs.
 
 - **Source**: `templates/polyfill.template.js`
-- **Functionality**: It provides stubs and working implementations for APIs like `runtime`, `storage`, `i18n`, `tabs`, `contextMenus`, and `notifications`.
+- **Functionality**: It provides explicit working, partial, and unsupported implementations for APIs like `runtime`, `storage`, `i18n`, `tabs`, `contextMenus`, and `notifications`. Local and sync storage expose extension-wide `storage.onChanged` plus area-filtered `StorageArea.onChanged` listener operations, but their page-lifetime-only propagation is reported as partial.
 - **Dependency**: It relies on the **Abstraction Layer** to perform its tasks. For example, `chrome.storage.local.set()` calls `_storageSet()`.
-- **Context Isolation**: The polyfill uses a `with` block and proxies to create a sandboxed global scope for the extension's scripts. This ensures that `window`, `chrome`, etc., refer to the polyfilled versions, minimizing conflicts with the host page.
+- **Context Isolation**: The polyfill uses a `with` block and proxies to create a sandboxed global scope for the extension's scripts. This ensures that `window`, `chrome`, etc., refer to the polyfilled versions, minimizing conflicts with the host page. The `document` binding is deliberately the native manager-realm DOM object because proxying it breaks identity and receiver checks. Its `defaultView` is consequently the native manager window, not the synthetic extension global; explicitly traversing that property exits the proxy boundary and is reported as partial source-execution behavior.
+- **Idle callbacks**: When the native manager window supplies both `requestIdleCallback` and `cancelIdleCallback`, the extension global receives that bound pair. If either half is absent, it receives a paired cancellable timeout fallback with approximate `didTimeout` and `timeRemaining()` behavior.
 
 ### 2.3. Asset Inlining and Management
 
@@ -64,7 +65,16 @@ A key feature is making the script self-contained. `assetsGenerator.js` is the e
     - **Binary assets** (images, fonts) are read and converted to Base64 Data URLs.
     - **Text assets** (CSS, HTML) are read, and their contents are also recursively scanned for more assets before being inlined.
 3.  **Asset Map**: All processed assets are stored in a large JavaScript object `EXTENSION_ASSETS_MAP`, which is injected into the final script.
-4.  **`runtime.getURL` Polyfill**: The polyfilled `chrome.runtime.getURL` function does not return a relative path. Instead, it looks up the requested path in the `EXTENSION_ASSETS_MAP` and generates a `blob:` or `data:` URL from the in-memory content. This allows the extension's code to access its resources as if they were files.
+4.  **`runtime.getURL` Polyfill**: The polyfilled `chrome.runtime.getURL` looks up a requested packaged resource in `EXTENSION_ASSETS_MAP`. A resource that was actually bundled receives a `blob:` or `data:` URL for its in-memory content. A resource that is not in the map retains its raw relative path; on an HTTP page that can resolve against the page origin and fail there rather than fabricating extension bytes.
+
+A safely contained exact `web_accessible_resources` path that is absent from
+the supplied package is not fabricated. It is omitted and added to the
+compatibility report as deterministic `missing-packaged-resource` evidence;
+the browser app also surfaces the resulting partial warning. Traversal,
+symlink escape, non-file exact targets, and missing required scripts or pages
+remain fatal. Return YouTube Dislike exercises the intentional missing case:
+its two omitted declarations become page-origin requests/404s in the controlled
+runtime slice, not synthesized data/blob assets.
 
 ### 2.4. Execution Orchestration
 
@@ -78,6 +88,12 @@ The generated userscript doesn't just dump all the code into the page. It follow
   2.  `document-end`
   3.  `document-idle`
 - **Assembly**: `scriptAssembler.js` is responsible for taking all the individual script contents and generating a single `executeAllScripts` function string, which neatly orders the code and CSS injections for each phase.
+
+This phase scheduler is separate from the extension-global API pair described
+above. For a `document-idle` registration, orchestration calls the native
+manager window's `requestIdleCallback` when that single method exists and
+otherwise waits for a 50 ms timeout. The paired, cancellable approximation is
+exposed only to idle-callback calls made by converted extension source.
 
 ### 2.5. Inter-Context Communication (Message Bus)
 
@@ -121,7 +137,24 @@ This is the primary workflow for converting an extension.
 4.  **Post-processing (`cli/minify.js`)**: Optionally, the final script is minified with `terser` or beautified with `prettier`.
 5.  **File Output**: The final string is written to the specified output file.
 
-### 3.2. File-by-File Module Responsibilities
+### 3.2. Browser workflow
+
+The static application reads ZIP/XPI/CRX packages or a selected extension
+folder into a bounded in-memory file map. A dedicated worker performs archive
+normalization and conversion through `src/browser/converter.js`, which shares
+the capability analyzer, generated templates, and report schema with the CLI
+but uses browser byte/file adapters. The UI receives the completed result and
+creates local download objects for the userscript and compatibility report;
+there is no conversion endpoint.
+
+The real-app browser acceptance setup drives that visible path for the exact
+pinned JSON Formatter, uBlacklist, and Video Speed Controller archives. It
+captures both downloads and hands the exact downloaded userscripts—not a
+second conversion—to Chromium, Firefox, and WebKit runtime projects. This is
+engine and generated-runtime coverage, not proof from branded Safari or the
+installed Quoid manager.
+
+### 3.3. File-by-File Module Responsibilities
 
 #### `src/cli/` - Command-Line Interface Layer
 

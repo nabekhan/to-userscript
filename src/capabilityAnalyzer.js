@@ -234,9 +234,9 @@ const COMMON_CAPABILITIES = {
   ),
   sourceExecution: capability(
     "partial",
-    "Extension files run inside generated async functions and a proxy with-scope rather than as separate classic-script parse/evaluation units or module environments. Program-level let, const, and class declarations are lowered to function-scoped bindings so ordinary cross-file references work, but const immutability, temporal-dead-zone and redeclaration errors, top-level this, source-level strict mode, and ES-module semantics can differ.",
+    "Extension files run inside generated async functions and a proxy with-scope rather than as separate classic-script parse/evaluation units or module environments. Program-level let, const, and class declarations are lowered to function-scoped bindings so ordinary cross-file references work, but const immutability, temporal-dead-zone and redeclaration errors, top-level this, source-level strict mode, and ES-module semantics can differ. The document binding is the userscript-manager realm's native DOM object so native identity and receiver checks work; document.defaultView is therefore the native manager window, not the synthetic extension global, and explicitly traversing it escapes the proxy's global-variable isolation.",
     [
-      "Review cross-file globals, top-level declarations/this, strict-mode assumptions, and module imports/exports",
+      "Review cross-file globals, top-level declarations/this, strict-mode assumptions, module imports/exports, and document.defaultView traversal",
     ],
   ),
   storage: capability(
@@ -309,6 +309,13 @@ const COMMON_CAPABILITIES = {
   webNavigation: capability(
     "unsupported",
     "Userscripts cannot observe browser-wide navigation events.",
+  ),
+  "webPlatform.requestIdleCallback": capability(
+    "partial",
+    "The native requestIdleCallback/cancelIdleCallback pair is preserved when both APIs are present. When either API is absent, the generated extension global supplies a cancellable timeout fallback with didTimeout and timeRemaining, but its scheduling and idle-deadline timing are approximate.",
+    [
+      "Review code that depends on native idle-period scheduling, deadline budgets, timeout ordering, or cancellation timing",
+    ],
   ),
   webRequest: capability(
     "unsupported",
@@ -726,7 +733,13 @@ function readMemberChain(tokens, start) {
   return { path, cursor };
 }
 
-const ANALYZED_GLOBAL_NAMES = new Set(["browser", "chrome", "fetch"]);
+const ANALYZED_GLOBAL_NAMES = new Set([
+  "browser",
+  "cancelIdleCallback",
+  "chrome",
+  "fetch",
+  "requestIdleCallback",
+]);
 
 function isExplicitGlobalMember(tokens, index) {
   return (
@@ -1230,17 +1243,17 @@ function collectApiPaths(source) {
   );
 }
 
-function callsGlobalFetch(source) {
+function callsGlobalFunction(source, functionName) {
   const tokens = tokenizeJavaScript(source);
   const scopeAnalysis = createScopeAnalysis(tokens);
 
   for (let index = 0; index < tokens.length; index += 1) {
-    if (tokens[index]?.value !== "fetch") continue;
+    if (tokens[index]?.value !== functionName) continue;
 
     const isUnqualified =
       tokens[index - 1]?.value !== "." &&
       tokens[index - 1]?.value !== "?." &&
-      !isNameShadowed(scopeAnalysis, "fetch", index);
+      !isNameShadowed(scopeAnalysis, functionName, index);
     if (!isUnqualified && !isExplicitGlobalMember(tokens, index)) continue;
 
     let cursor = index + 1;
@@ -1253,6 +1266,10 @@ function callsGlobalFetch(source) {
   }
 
   return false;
+}
+
+function callsGlobalFetch(source) {
+  return callsGlobalFunction(source, "fetch");
 }
 
 function hasSourceUseStrictDirective(source) {
@@ -1323,7 +1340,13 @@ function normalizeSources(jsSources) {
 }
 
 function resolveApiCapability(apiPath) {
-  const [namespace, member = "", operation = ""] = apiPath.split(".");
+  const [
+    namespace,
+    member = "",
+    operation = "",
+    eventOperation = "",
+    ...remainingMembers
+  ] = apiPath.split(".");
 
   if (["action", "browserAction", "pageAction"].includes(namespace)) {
     return "action";
@@ -1370,7 +1393,22 @@ function resolveApiCapability(apiPath) {
 
   if (namespace === "storage") {
     if (member === "local" || member === "sync") {
-      if (operation && !["get", "set", "remove", "clear"].includes(operation)) {
+      const isStorageAreaOperation = ["get", "set", "remove", "clear"].includes(
+        operation,
+      );
+      if (operation === "onChanged") {
+        const isStorageAreaChangeEvent =
+          remainingMembers.length === 0 &&
+          (!eventOperation ||
+            [
+              "addListener",
+              "removeListener",
+              "hasListener",
+              "hasListeners",
+            ].includes(eventOperation));
+        return isStorageAreaChangeEvent ? "storage.events" : "storage.other";
+      }
+      if (operation && !isStorageAreaOperation) {
         return "storage.other";
       }
       return member === "local" ? "storage.local" : "storage.sync";
@@ -1449,6 +1487,110 @@ function hasContent(value) {
   return Boolean(
     value && typeof value === "object" && Object.keys(value).length,
   );
+}
+
+function compareCapabilityEvidence(left, right) {
+  return [left.kind, left.value, left.source ?? "", String(left.optional)]
+    .join("\0")
+    .localeCompare(
+      [
+        right.kind,
+        right.value,
+        right.source ?? "",
+        String(right.optional),
+      ].join("\0"),
+    );
+}
+
+const MISSING_WEB_ACCESSIBLE_RESOURCE_DESCRIPTION =
+  " Missing declared packaged web-accessible resources were omitted:";
+
+/**
+ * Adds post-read evidence for safe, exact web-accessible-resource paths that
+ * were declared by the manifest but absent from the supplied package.
+ *
+ * Capability analysis runs before asset bundling in both conversion paths, so
+ * absence cannot be established during the initial static scan. Keeping this
+ * annotation here gives the CLI and browser converter the same deterministic
+ * report shape without weakening manifest-path validation.
+ *
+ * @param {object|null} report Capability report returned by analyzeCapabilities
+ * @param {Array<string>} missingPaths Canonical extension-relative paths
+ * @returns {object|null} The same report object, annotated in place
+ */
+function annotateMissingWebAccessibleResources(report, missingPaths = []) {
+  if (!report || !Array.isArray(report.findings)) return report;
+
+  const normalizedPaths = [
+    ...new Set(
+      (Array.isArray(missingPaths) ? missingPaths : [])
+        .filter((value) => typeof value === "string" && value.length > 0)
+        .sort((left, right) => left.localeCompare(right)),
+    ),
+  ];
+  if (normalizedPaths.length === 0) return report;
+
+  const finding = report.findings.find(
+    ({ capability: capabilityName }) =>
+      capabilityName === "webAccessibleResources",
+  );
+  if (!finding) return report;
+
+  const existingEvidence = Array.isArray(finding.evidence)
+    ? finding.evidence
+    : [];
+  const evidenceByKey = new Map(
+    existingEvidence.map((evidence) => [
+      [
+        evidence.kind,
+        evidence.value,
+        evidence.source ?? "",
+        Boolean(evidence.optional),
+      ].join("\0"),
+      evidence,
+    ]),
+  );
+  for (const missingPath of normalizedPaths) {
+    const evidence = {
+      kind: "missing-packaged-resource",
+      value: missingPath,
+      optional: false,
+      source: "manifest.web_accessible_resources",
+    };
+    evidenceByKey.set(
+      [evidence.kind, evidence.value, evidence.source, false].join("\0"),
+      evidence,
+    );
+  }
+  finding.evidence = [...evidenceByKey.values()].sort(
+    compareCapabilityEvidence,
+  );
+
+  const allMissingPaths = finding.evidence
+    .filter((evidence) => evidence.kind === "missing-packaged-resource")
+    .map((evidence) => evidence.value)
+    .sort((left, right) => left.localeCompare(right));
+  const description = String(finding.description || "");
+  const baseDescription = description.includes(
+    MISSING_WEB_ACCESSIBLE_RESOURCE_DESCRIPTION,
+  )
+    ? description.slice(
+        0,
+        description.indexOf(MISSING_WEB_ACCESSIBLE_RESOURCE_DESCRIPTION),
+      )
+    : description;
+  finding.description = `${baseDescription}${MISSING_WEB_ACCESSIBLE_RESOURCE_DESCRIPTION} ${allMissingPaths
+    .map((missingPath) => JSON.stringify(missingPath))
+    .join(
+      ", ",
+    )}. Calls to runtime.getURL for an omitted path fall back to a relative URL that may resolve against the current page origin.`;
+
+  const requirement =
+    "Restore each missing packaged resource, or remove both its manifest declaration and every runtime reference.";
+  finding.requirements = [
+    ...new Set([...(finding.requirements || []), requirement]),
+  ];
+  return report;
 }
 
 function analyzeCapabilities(parsedManifest = {}, jsSources = []) {
@@ -1633,6 +1775,10 @@ function analyzeCapabilities(parsedManifest = {}, jsSources = []) {
     );
   }
   for (const registration of javascriptRegistrations) {
+    addFeature(
+      "sourceExecution",
+      `content_scripts[${registration.index}].js:generated async proxy/with wrapper`,
+    );
     if (registration.files.length > 1) {
       addFeature(
         "sourceExecution",
@@ -1644,10 +1790,22 @@ function analyzeCapabilities(parsedManifest = {}, jsSources = []) {
   const backgroundScripts = Array.isArray(manifest.background?.scripts)
     ? manifest.background.scripts.filter((file) => typeof file === "string")
     : [];
+  if (backgroundScripts.length > 0) {
+    addFeature(
+      "sourceExecution",
+      "background.scripts:generated async proxy/with wrapper",
+    );
+  }
   if (backgroundScripts.length > 1) {
     addFeature(
       "sourceExecution",
       `background.scripts:${backgroundScripts.length} files`,
+    );
+  }
+  if (manifest.background?.service_worker) {
+    addFeature(
+      "sourceExecution",
+      "background.service_worker:generated async proxy/with wrapper",
     );
   }
   if (
@@ -1720,6 +1878,15 @@ function analyzeCapabilities(parsedManifest = {}, jsSources = []) {
         optional: false,
       });
     }
+    for (const idleApiName of ["requestIdleCallback", "cancelIdleCallback"]) {
+      if (!callsGlobalFunction(source.code, idleApiName)) continue;
+      addEvidence("webPlatform.requestIdleCallback", {
+        kind: "source-semantics",
+        value: `global ${idleApiName} call`,
+        source: source.name,
+        optional: false,
+      });
+    }
 
     for (const apiPath of collectApiPaths(source.code)) {
       if (!apiPathSources.has(apiPath)) apiPathSources.set(apiPath, new Set());
@@ -1741,17 +1908,8 @@ function analyzeCapabilities(parsedManifest = {}, jsSources = []) {
           "unsupported",
           `No ${profile.label} conversion support is declared for ${capabilityName}.`,
         );
-      const evidence = [...evidenceMap.values()].sort((left, right) =>
-        [left.kind, left.value, left.source ?? "", String(left.optional)]
-          .join("\0")
-          .localeCompare(
-            [
-              right.kind,
-              right.value,
-              right.source ?? "",
-              String(right.optional),
-            ].join("\0"),
-          ),
+      const evidence = [...evidenceMap.values()].sort(
+        compareCapabilityEvidence,
       );
 
       return {
@@ -1802,6 +1960,7 @@ module.exports = {
   CAPABILITY_PROFILES,
   CAPABILITY_STATUSES,
   analyzeCapabilities,
+  annotateMissingWebAccessibleResources,
   collectApiPaths,
   resolveApiCapability,
 };

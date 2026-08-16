@@ -9,6 +9,9 @@ const scriptAssembler = require("./scriptAssembler");
 const { generateBuildPolyfillString } = require("./buildPolyfillString");
 const { getIcon } = require("./getIcon");
 const { AssetGenerator } = require("./assetsGenerator");
+const {
+  annotateMissingWebAccessibleResources,
+} = require("./capabilityAnalyzer");
 
 /**
  * Prepares CSS data for injection into the template.
@@ -138,8 +141,16 @@ async function buildUserScript({
     locale,
     ignoredAssets,
   );
-  const { assetsMap, optionsPagePath, popupPagePath } =
-    await assetGenerator.generateAssetsMap(parsedManifest);
+  const {
+    assetsMap,
+    optionsPagePath,
+    popupPagePath,
+    missingWebAccessibleResources,
+  } = await assetGenerator.generateAssetsMap(parsedManifest);
+  annotateMissingWebAccessibleResources(
+    compatibilityReport,
+    missingWebAccessibleResources,
+  );
 
   const processedCssContents = {};
   for (const [cssPath, cssContent] of Object.entries(cssContents)) {

@@ -72,6 +72,65 @@ async function resolveContainedFile(
   return realCandidate;
 }
 
+/**
+ * Distinguishes a genuinely absent, safely contained file from a missing path
+ * reached through a broken or escaping symbolic link. Call this only after a
+ * contained-file lookup reports ENOENT.
+ *
+ * @param {string} extensionRoot Absolute extension-package root
+ * @param {string} reference Canonical or manifest resource reference
+ * @returns {Promise<boolean>} True only when no lexical entry exists and the
+ * nearest existing ancestor resolves inside the extension root
+ */
+async function isSafelyMissingContainedFile(extensionRoot, reference) {
+  const absoluteRoot = path.resolve(extensionRoot);
+  const normalized = resolveExtensionReferencePath(reference, {
+    allowRootRelative: true,
+  });
+  const candidate = path.resolve(absoluteRoot, normalized);
+  if (!isContainedPath(absoluteRoot, candidate)) {
+    throw pathSafetyError(
+      `Extension path resolves outside the extension directory: ${reference}`,
+    );
+  }
+
+  try {
+    await fs.promises.lstat(candidate);
+    // A lexical entry that cannot be resolved is commonly a dangling symlink,
+    // not an absent packaged file that is safe to omit.
+    return false;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+
+  const realRoot = await fs.promises.realpath(absoluteRoot);
+  let ancestor = path.dirname(candidate);
+  while (isContainedPath(absoluteRoot, ancestor)) {
+    try {
+      await fs.promises.lstat(ancestor);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      if (ancestor === absoluteRoot) throw error;
+      ancestor = path.dirname(ancestor);
+      continue;
+    }
+
+    // Keep realpath separate from lstat's ENOENT branch: a broken ancestor
+    // symlink must remain fatal rather than looking like an absent directory.
+    const realAncestor = await fs.promises.realpath(ancestor);
+    if (!isContainedPath(realRoot, realAncestor)) {
+      throw pathSafetyError(
+        `Extension path escapes through a symbolic link: ${reference}`,
+      );
+    }
+    return true;
+  }
+
+  throw pathSafetyError(
+    `Extension path resolves outside the extension directory: ${reference}`,
+  );
+}
+
 function resolveContainedFileSync(
   extensionRoot,
   reference,
@@ -119,6 +178,7 @@ module.exports = {
   UNSAFE_EXTENSION_PATH,
   isContainedPath,
   isUnsafeExtensionPathError,
+  isSafelyMissingContainedFile,
   normalizeExtensionReference,
   resolveContainedFile,
   resolveContainedFileSync,

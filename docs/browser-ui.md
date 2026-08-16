@@ -19,6 +19,10 @@ shared runtime templates.
   controls.
 - The interface exports both a `.user.js` file and a deterministic
   `.compatibility.json` report.
+- A safely contained, exact `web_accessible_resources` entry that is absent
+  from the selected package is omitted with visible
+  `missing-packaged-resource` evidence. Unsafe paths and missing required
+  content/background scripts or UI pages still stop conversion.
 
 CRX packages are treated as containers. The web converter locates the embedded
 ZIP according to Chromium's documented CRX2/CRX3 layout, but it does **not**
@@ -65,6 +69,32 @@ checks conversion and both downloads in Chromium, Firefox, and WebKit. Unit
 tests cover ZIP/XPI/CRX handling, path rejection, generated syntax, compatibility
 reporting, and missing-file diagnostics.
 
+The opt-in real-app pipeline goes beyond the build and basic fixture. A setup
+project selects the checksum-pinned JSON Formatter 2.2.0, uBlacklist 10.0.2,
+and Video Speed Controller 0.11.1 archives through the visible UI and captures
+both downloads. Chromium, Firefox, and WebKit runtime projects then execute the
+exact downloaded userscripts under the narrow Quoid emulator. The local run is
+21/21:
+
+```bash
+TO_USERSCRIPT_CORPUS_OFFLINE=1 npx playwright test \
+  --config tests/real-apps/browser-ui/playwright.config.js
+```
+
+The same pipeline can target the deployed static site:
+
+```bash
+TO_USERSCRIPT_CORPUS_OFFLINE=1 \
+TO_USERSCRIPT_WEB_URL=https://nabekhan.github.io/to-userscript/ \
+npx playwright test --config tests/real-apps/browser-ui/playwright.config.js
+```
+
+That deployed run is meaningful only after the commit under test has finished
+deploying. Playwright WebKit remains engine coverage; neither this pipeline nor
+the basic UI suite loads Safari's installed Userscripts manager. The recorded
+native Safari result therefore retains the exact-artifact boundary described
+in [`validation-2026-08-15.md`](validation-2026-08-15.md).
+
 The repository's `pages.yml` workflow performs `npm ci` and the same
 `npm run web:build` on pushes to `main` and the compatibility-overhaul branch,
 then deploys only `dist/web` through GitHub Pages. There is no application
@@ -76,6 +106,15 @@ browser.
 - Static analysis cannot establish runtime reachability.
 - Conversion does not make unsupported WebExtension APIs work; blocked output
   is downloadable for manual repair and is labeled accordingly.
+- Local/sync `StorageArea.onChanged` listener operations work only within the
+  generated page-lifetime runtime and are reported as partial, not as
+  browser-context-wide events.
+- The generated extension scope exposes the native manager-realm `document`
+  for DOM identity. `document.defaultView` therefore reaches the native
+  manager window instead of the synthetic extension-global proxy.
+- Native idle scheduling is used only when both `requestIdleCallback` and
+  `cancelIdleCallback` exist; otherwise the extension scope receives a
+  cancellable but timing-approximate fallback.
 - Folder drag-and-drop is not promised across browsers; the explicit folder
   picker is the supported directory path.
 - Inputs are held in memory, so the limits above are intentionally lower than

@@ -182,6 +182,34 @@ describe("WebExtension API detection", () => {
     expect(resolveApiCapability("storage.local.getBytesInUse")).toBe(
       "storage.other",
     );
+    for (const listenerMethod of [
+      "addListener",
+      "removeListener",
+      "hasListener",
+      "hasListeners",
+    ]) {
+      expect(
+        resolveApiCapability(`storage.local.onChanged.${listenerMethod}`),
+      ).toBe("storage.events");
+      expect(
+        resolveApiCapability(`storage.sync.onChanged.${listenerMethod}`),
+      ).toBe("storage.events");
+    }
+    expect(resolveApiCapability("storage.onChanged.addListener")).toBe(
+      "storage.events",
+    );
+    expect(resolveApiCapability("storage.local.onChanged.unknownMethod")).toBe(
+      "storage.other",
+    );
+    expect(resolveApiCapability("storage.local.setAccessLevel")).toBe(
+      "storage.other",
+    );
+    expect(resolveApiCapability("storage.managed.onChanged.addListener")).toBe(
+      "storage.managed",
+    );
+    expect(resolveApiCapability("storage.session.onChanged.addListener")).toBe(
+      "storage.session",
+    );
     expect(resolveApiCapability("cookies.getAllCookieStores")).toBe(
       "cookies.stores",
     );
@@ -247,6 +275,94 @@ describe("analyzeCapabilities", () => {
     `,
   };
 
+  it("classifies StorageArea change events without broadening unsupported storage APIs", () => {
+    const report = analyzeCapabilities(
+      {},
+      {
+        "storage-events.js": `
+          browser.storage.local.get("ordinary-local-value");
+          chrome.storage.local.onChanged.addListener(localListener);
+          chrome.storage.local.onChanged.removeListener(localListener);
+          chrome.storage.local.onChanged.hasListener(localListener);
+          chrome.storage.local.onChanged.hasListeners();
+
+          const syncArea = browser.storage.sync;
+          syncArea.set({ ordinarySyncValue: true });
+          const { onChanged: syncChanges } = syncArea;
+          syncChanges.addListener(syncListener);
+          syncChanges.removeListener(syncListener);
+          syncChanges.hasListener(syncListener);
+          syncChanges.hasListeners();
+
+          browser.storage.onChanged.addListener(globalListener);
+          chrome.storage.managed.get("policy");
+          browser.storage.session.get("temporary");
+          chrome.storage.local.getBytesInUse();
+          browser.storage.sync.setAccessLevel({ accessLevel: "trusted_contexts" });
+          chrome.storage.local.onChanged.unknownMethod();
+        `,
+      },
+    );
+
+    expect(report.apiPaths).toEqual([
+      "storage.local.get",
+      "storage.local.getBytesInUse",
+      "storage.local.onChanged.addListener",
+      "storage.local.onChanged.hasListener",
+      "storage.local.onChanged.hasListeners",
+      "storage.local.onChanged.removeListener",
+      "storage.local.onChanged.unknownMethod",
+      "storage.managed.get",
+      "storage.onChanged.addListener",
+      "storage.session.get",
+      "storage.sync.onChanged.addListener",
+      "storage.sync.onChanged.hasListener",
+      "storage.sync.onChanged.hasListeners",
+      "storage.sync.onChanged.removeListener",
+      "storage.sync.set",
+      "storage.sync.setAccessLevel",
+    ]);
+
+    expect(getFinding(report, "storage.local")).toMatchObject({
+      status: "polyfilled",
+      required: true,
+    });
+    expect(getFinding(report, "storage.sync")).toMatchObject({
+      status: "partial",
+      required: true,
+    });
+    expect(getFinding(report, "storage.events")).toMatchObject({
+      status: "partial",
+      required: true,
+    });
+    expect(
+      getFinding(report, "storage.events").evidence.map(({ value }) => value),
+    ).toEqual([
+      "storage.local.onChanged.addListener",
+      "storage.local.onChanged.hasListeners",
+      "storage.local.onChanged.hasListener",
+      "storage.local.onChanged.removeListener",
+      "storage.onChanged.addListener",
+      "storage.sync.onChanged.addListener",
+      "storage.sync.onChanged.hasListeners",
+      "storage.sync.onChanged.hasListener",
+      "storage.sync.onChanged.removeListener",
+    ]);
+    expect(getFinding(report, "storage.managed").status).toBe("unsupported");
+    expect(getFinding(report, "storage.session").status).toBe("unsupported");
+    expect(getFinding(report, "storage.other")).toMatchObject({
+      status: "unsupported",
+      required: true,
+    });
+    expect(
+      getFinding(report, "storage.other").evidence.map(({ value }) => value),
+    ).toEqual([
+      "storage.local.getBytesInUse",
+      "storage.local.onChanged.unknownMethod",
+      "storage.sync.setAccessLevel",
+    ]);
+  });
+
   it("reports RES-like blockers and never promotes no-op stubs", () => {
     const report = analyzeCapabilities(resLikeManifest, resLikeSources);
 
@@ -293,9 +409,7 @@ describe("analyzeCapabilities", () => {
   it("uses compatible/degraded/blocked viability deterministically", () => {
     const compatible = analyzeCapabilities(
       {
-        content_scripts: [
-          { matches: ["https://example.test/*"], js: ["x.js"] },
-        ],
+        content_scripts: [{ matches: ["https://example.test/*"] }],
       },
       {
         "z.js": "chrome.storage.local.get('key');",
@@ -304,9 +418,7 @@ describe("analyzeCapabilities", () => {
     );
     const compatibleReordered = analyzeCapabilities(
       {
-        content_scripts: [
-          { matches: ["https://example.test/*"], js: ["x.js"] },
-        ],
+        content_scripts: [{ matches: ["https://example.test/*"] }],
       },
       {
         "a.js": "chrome.runtime.getManifest();",
@@ -471,7 +583,17 @@ describe("analyzeCapabilities", () => {
     expect(execution.description).toContain("async functions");
     expect(execution.description).toContain("strict mode");
     expect(execution.description).toContain("module");
+    expect(execution.description).toContain("document.defaultView");
+    expect(execution.description).toContain("native manager window");
+    expect(execution.requirements).toContain(
+      "Review cross-file globals, top-level declarations/this, strict-mode assumptions, module imports/exports, and document.defaultView traversal",
+    );
     expect(execution.evidence).toEqual([
+      {
+        kind: "manifest-feature",
+        value: "background.service_worker:generated async proxy/with wrapper",
+        optional: false,
+      },
       {
         kind: "manifest-feature",
         value: "background.service_worker:type=module",
@@ -488,12 +610,118 @@ describe("analyzeCapabilities", () => {
         optional: false,
       },
       {
+        kind: "manifest-feature",
+        value: "content_scripts[0].js:generated async proxy/with wrapper",
+        optional: false,
+      },
+      {
+        kind: "manifest-feature",
+        value: "content_scripts[1].js:generated async proxy/with wrapper",
+        optional: false,
+      },
+      {
         kind: "source-semantics",
         value: "source-level use strict directive",
         source: "first.js",
         optional: false,
       },
     ]);
+  });
+
+  it("reports the execution wrapper for single-file content and background JavaScript", () => {
+    const contentReport = analyzeCapabilities(
+      {
+        content_scripts: [
+          {
+            matches: ["https://example.test/*"],
+            js: ["content.js"],
+          },
+        ],
+      },
+      {
+        "content.js":
+          "document.documentElement.dataset.realm = document.defaultView === window ? 'native' : 'proxy';",
+      },
+    );
+    const contentExecution = getFinding(contentReport, "sourceExecution");
+    expect(contentExecution).toMatchObject({
+      status: "partial",
+      required: true,
+      evidence: [
+        {
+          kind: "manifest-feature",
+          value: "content_scripts[0].js:generated async proxy/with wrapper",
+          optional: false,
+        },
+      ],
+    });
+    expect(contentExecution.description).toContain("document.defaultView");
+    expect(contentReport.viability).toBe("degraded");
+
+    const backgroundReport = analyzeCapabilities(
+      {
+        background: {
+          scripts: ["background.js"],
+          persistent: false,
+        },
+      },
+      { "background.js": "globalThis.backgroundReady = true;" },
+    );
+    expect(getFinding(backgroundReport, "sourceExecution")).toMatchObject({
+      status: "partial",
+      required: true,
+      evidence: [
+        {
+          kind: "manifest-feature",
+          value: "background.scripts:generated async proxy/with wrapper",
+          optional: false,
+        },
+      ],
+    });
+  });
+
+  it("reports approximate idle-callback fallback semantics without flagging shadowed helpers", () => {
+    const report = analyzeCapabilities(
+      {},
+      {
+        "idle.js": `
+          requestIdleCallback(run, { timeout: 250 });
+          window.cancelIdleCallback(callbackId);
+        `,
+      },
+    );
+    const idle = getFinding(report, "webPlatform.requestIdleCallback");
+
+    expect(idle).toMatchObject({ status: "partial", required: true });
+    expect(idle.description).toContain("preserved when both");
+    expect(idle.description).toContain("approximate");
+    expect(idle.evidence).toEqual([
+      {
+        kind: "source-semantics",
+        value: "global cancelIdleCallback call",
+        source: "idle.js",
+        optional: false,
+      },
+      {
+        kind: "source-semantics",
+        value: "global requestIdleCallback call",
+        source: "idle.js",
+        optional: false,
+      },
+    ]);
+
+    const shadowed = analyzeCapabilities(
+      {},
+      `function schedule(requestIdleCallback, cancelIdleCallback) {
+         requestIdleCallback(run);
+         cancelIdleCallback(1);
+       }`,
+    );
+    expect(
+      shadowed.findings.some(
+        (finding) => finding.capability === "webPlatform.requestIdleCallback",
+      ),
+    ).toBe(false);
   });
 
   it("reports Quoid match-scheme narrowing and update-version constraints", () => {
@@ -572,9 +800,7 @@ describe("analyzeCapabilities", () => {
     const report = analyzeCapabilities(
       {
         optional_permissions: ["history"],
-        content_scripts: [
-          { matches: ["https://example.test/*"], js: ["main.js"] },
-        ],
+        content_scripts: [{ matches: ["https://example.test/*"] }],
       },
       [],
     );

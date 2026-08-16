@@ -52,10 +52,13 @@ test("converts locally, shows diagnostics, and exports both artifacts", async ({
   });
 
   await expect(page.locator("#results-panel")).toBeVisible();
-  await expect(page.locator("#viability-badge")).toHaveText("Compatible");
+  await expect(page.locator("#viability-badge")).toHaveText("Needs review");
   await expect(page.locator("#extension-name")).toHaveText("Local UI fixture");
   await expect(
-    page.getByText("No required compatibility gaps were detected"),
+    page.getByText("sourceExecution", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("1 required item", { exact: true }),
   ).toBeVisible();
 
   const reportDownload = page.waitForEvent("download");
@@ -69,7 +72,12 @@ test("converts locally, shows diagnostics, and exports both artifacts", async ({
   for await (const chunk of reportStream) chunks.push(chunk);
   const reportJson = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   expect(reportJson.target).toBe("quoid");
-  expect(reportJson.compatibility.viability).toBe("compatible");
+  expect(reportJson.compatibility.viability).toBe("degraded");
+  expect(
+    reportJson.compatibility.findings.find(
+      ({ capability }) => capability === "sourceExecution",
+    ),
+  ).toMatchObject({ status: "partial", required: true });
 
   const scriptDownload = page.waitForEvent("download");
   await page.getByRole("button", { name: "Download userscript" }).click();

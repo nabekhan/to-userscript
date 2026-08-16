@@ -17,7 +17,9 @@ Useful options:
 node tests/corpus/run-corpus.js --app simple-fixture
 node tests/corpus/run-corpus.js --app web-search-navigator,reddit-enhancement-suite
 node tests/corpus/run-corpus.js --app ublock-origin,dark-reader
+node tests/corpus/run-corpus.js --app ublacklist,video-speed-controller
 node tests/corpus/run-corpus.js --app json-formatter
+node tests/corpus/run-corpus.js --app return-youtube-dislike
 node tests/corpus/run-corpus.js --offline
 node tests/corpus/run-corpus.js --refresh
 ```
@@ -39,6 +41,24 @@ node tests/corpus/run-corpus.js --refresh
   project's official Chromium release asset. Its persistent background page,
   blocking/network APIs, and multiple document-start registrations provide a
   deliberately difficult, network-heavy feature profile.
+- **uBlacklist 10.0.2** is pinned to tag `v10.0.2` and commit
+  `7ca658d8936e8b1664bdb3a9bdc26cc0543e69ff`. The input is the official Chrome
+  release asset. Its Google result discovery, stored rules, dynamic filtering,
+  foreground controls, and packaged dynamic module provide both a substantial
+  supported page slice and an explicit extension-origin module boundary.
+- **Video Speed Controller 0.11.1** is pinned to tag `v0.11.1` and commit
+  `8f9bc13cd1d8bad549795da265735159d9e9fad1`. The input is the official release
+  asset. Its real HTML5-video controller exercises DOM identity, open shadow
+  roots, keyboard controls, idle scheduling, storage events, and dynamically
+  inserted media.
+- **Return YouTube Dislike 4.0.4** is pinned to tag `v4.0.4` and commit
+  `51afbdaee1bf88171ccca587dfede14dcb72a918`. The input is the official Chrome
+  release asset. Its YouTube content script and public vote API provide a
+  recognizable foreground behavior slice, while its service worker and other
+  browser APIs keep the full compatibility result honestly blocked. The
+  official ZIP also declares two packaged resources it does not contain; the
+  converter reports both omissions rather than silently treating them as
+  available.
 - **Dark Reader 4.9.129** is pinned to tag `v4.9.129` and commit
   `c2a707302a39b8047543712e9c582bac07835d34`. The input is the upstream
   project's official Chrome MV3 release asset. Its service worker, main- and
@@ -74,6 +94,13 @@ Compatibility blockers and conversion failures are corpus observations, so
 they do not by themselves make the runner exit unsuccessfully. Download,
 checksum, configuration, or harness failures do.
 
+An absent, safely contained, exact `web_accessible_resources` declaration is
+omitted with deterministic `missing-packaged-resource` evidence and a visible
+partial warning. Return YouTube Dislike's official archive currently exercises
+that rule for `menu-fixer.js` and `ryd.script.js`. Unsafe paths, non-file exact
+targets, and missing required content/background scripts or UI pages remain
+fatal.
+
 Conversion and generated-code syntax checks are not browser-runtime tests.
 The corpus must not be cited as evidence that any converted extension works in
 Safari, Userscripts, or another userscript manager.
@@ -89,11 +116,31 @@ compatibility:
 npx playwright test --config tests/real-apps/wsn/playwright.config.js
 TO_USERSCRIPT_CORPUS_OFFLINE=1 npx playwright test \
   --config tests/real-apps/json-formatter/playwright.config.js
+TO_USERSCRIPT_CORPUS_OFFLINE=1 npx playwright test \
+  --config tests/real-apps/ublacklist/playwright.config.js
+TO_USERSCRIPT_CORPUS_OFFLINE=1 npx playwright test \
+  --config tests/real-apps/videospeed/playwright.config.js
+TO_USERSCRIPT_CORPUS_OFFLINE=1 npx playwright test \
+  --config tests/real-apps/return-youtube-dislike/playwright.config.js
 TO_USERSCRIPT_REAL_APPS=1 npx playwright test \
   --config tests/real-apps/blocked/playwright.config.js
+TO_USERSCRIPT_CORPUS_OFFLINE=1 npx playwright test \
+  --config tests/real-apps/browser-ui/playwright.config.js
 ```
 
-The Web Search Navigator and JSON Formatter suites assert supported foreground
-behavior. The Dark Reader/uBlock Origin suite is deliberately negative: it
-checks that blocked conversions remain visibly blocked and do not falsely
-appear to provide their defining browser-level behavior.
+Web Search Navigator passes 3/3 and JSON Formatter passes 6/6. The newer
+standalone slices pass 12/12 for uBlacklist, 9/9 for Video Speed Controller,
+and 6/6 for Return YouTube Dislike. Each count spans Chromium, Firefox, and
+WebKit. Their full reports remain blocked: the assertions prove only the named
+foreground behavior and, for uBlacklist, the visible packaged-module boundary.
+The Dark Reader/uBlock Origin suite is deliberately negative: it checks that
+blocked conversions remain visibly blocked and do not falsely appear to
+provide their defining browser-level behavior.
+
+The browser-UI pipeline is a separate 21/21 local acceptance suite. Its setup
+project selects the exact pinned JSON Formatter, uBlacklist, and Video Speed
+Controller archives in the visible converter, downloads both artifacts, and
+then runs the exact downloaded userscripts in all three engines. Set
+`TO_USERSCRIPT_WEB_URL=https://nabekhan.github.io/to-userscript/` to exercise
+the deployed Pages build; that hosted run must be repeated after the commit
+under test has actually deployed.

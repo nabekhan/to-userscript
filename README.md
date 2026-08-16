@@ -68,10 +68,22 @@ or manager-native acceptance tests.
 - Independent `content_scripts` registrations with match/exclude patterns,
   include/exclude globs, frames, file order, and `run_at` scheduling.
 - Async Quoid GM storage and privileged XHR adapters.
+- Generated-runtime `storage.onChanged` and
+  `storage.local`/`storage.sync` `StorageArea.onChanged` events, with the
+  page-lifetime boundary disclosed as partial.
 - Page-lifetime runtime messaging and a pseudo-background context, both
   explicitly reported as narrower than a real extension.
 - Packaged assets, localized strings, content CSS, and sandboxed popup/options
   pages bundled into one artifact.
+- Deterministic warnings for safely contained, exact
+  `web_accessible_resources` declarations that are absent from an upstream
+  package; unsafe paths and missing required scripts/pages remain fatal.
+- Native manager-realm `document` identity in the current generated runtime,
+  so DOM receiver checks work; `document.defaultView` is consequently the
+  native manager window, not the synthetic extension global.
+- A native `requestIdleCallback`/`cancelIdleCallback` pair when both exist,
+  with a cancellable timeout approximation on the generated extension global
+  where either half is unavailable.
 - Authenticated, source-gated iframe bridges and closed-shadow in-page UI.
 - ZIP/CRX traversal, symlink, truncation, count, per-entry, total-size, and
   compression-ratio defenses.
@@ -103,7 +115,10 @@ Tests on this Mac with Safari and Userscripts 4.8.6 confirm:
 
 Playwright WebKit is useful engine coverage but is not Safari and does not load
 the real Userscripts extension. The separate Safari harness records
-manager-native observations.
+manager-native observations. The recorded Safari artifact predates several
+later regression-backed generated-runtime repairs, including the native
+`document` and idle-callback changes above; those final changes have unit and
+three-engine Playwright coverage and are not relabeled as native Safari proof.
 
 ## Tests
 
@@ -126,24 +141,33 @@ Read [`tests/safari/README.md`](tests/safari/README.md) before the smoke run; it
 installs one uniquely named fixture into the configured Userscripts directory
 and removes only that validated fixture.
 
-The opt-in pinned six-entry corpus covers a simple MV3 fixture, Web Search
+The opt-in pinned nine-entry corpus covers a simple MV3 fixture, Web Search
 Navigator 0.5.2, and official releases of RES 5.24.10, uBlock Origin 1.73.0,
-Dark Reader 4.9.129, and JSON Formatter 2.2.0:
+uBlacklist 10.0.2, Video Speed Controller 0.11.1, Return YouTube Dislike
+4.0.4, Dark Reader 4.9.129, and JSON Formatter 2.2.0:
 
 ```bash
 node tests/corpus/run-corpus.js
 node tests/corpus/run-corpus.js --offline
 ```
 
-All six currently convert and pass a generated-code syntax check. The simple
-fixture is rated degraded; the five real extensions are rated blocked. These
+All nine currently convert and pass a generated-code syntax check. The simple
+fixture is rated degraded; the eight real extensions are rated blocked. These
 are conversion and static-analysis results, not browser-runtime proof.
 
 Opt-in runtime slices use the unchanged generated artifacts in local
 Playwright Chromium, Firefox, and WebKit. Web Search Navigator and JSON
-Formatter exercise supported foreground behavior; negative Dark Reader and
-uBlock Origin smokes confirm that blocked conversions do not masquerade as
-working browser-level extensions. See
+Formatter exercise supported foreground behavior. New three-engine suites
+exercise uBlacklist's result filtering and controls (12/12), Video Speed
+Controller's real controller and keyboard behavior (9/9), and Return YouTube
+Dislike's count and ratio-bar slice against routed APIs (6/6). Negative Dark
+Reader and uBlock Origin smokes confirm that blocked conversions do not
+masquerade as working browser-level extensions.
+
+A separate 21/21 local pipeline feeds the exact pinned JSON Formatter,
+uBlacklist, and Video Speed Controller ZIPs through the visible browser app,
+captures its `.user.js` and report downloads, and executes those exact
+downloads in all three Playwright engines. See
 [`tests/corpus/README.md`](tests/corpus/README.md) for the exact commands and
 scope boundaries.
 
@@ -153,7 +177,7 @@ scope boundaries.
   normative manager contract and primary-source research.
 - [`docs/compatibility-roadmap.md`](docs/compatibility-roadmap.md) — scope,
   acceptance gates, and remaining work.
-- [`docs/browser-ui.md`](docs/browser-ui.md) — local-only web architecture and
+- [`docs/browser-ui.md`](docs/browser-ui.md) — client-only web architecture and
   browser input limits.
 - [`docs/tampermonkey-black-box.md`](docs/tampermonkey-black-box.md) —
   observation-only results from running one unchanged Quoid artifact in actual

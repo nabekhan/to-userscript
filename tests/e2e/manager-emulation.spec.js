@@ -187,6 +187,9 @@ test.describe("manager emulation (not real Safari/Quoid)", () => {
       .toBe(1);
     const matchedState = await readFixtureState(page);
     expect(matchedState.isolatedGlobalRoundTrip).toBe(true);
+    expect(matchedState.nativeDocumentDefaultView).toBe(true);
+    expect(matchedState.documentNodeBrandCheck).toBe(true);
+    expect(matchedState.documentReceiverCheck).toBe(true);
     expect(
       await page.evaluate(() =>
         Object.prototype.hasOwnProperty.call(

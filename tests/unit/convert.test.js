@@ -279,6 +279,68 @@ describe("complete conversion", () => {
     expect(output).toContain("data:font/ttf;base64,");
   });
 
+  it("omits missing exact web-accessible resources with deterministic report evidence", async () => {
+    const extensionDir = path.join(outputDir, "missing-war-extension");
+    fs.mkdirSync(extensionDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(extensionDir, "manifest.json"),
+      JSON.stringify({
+        manifest_version: 3,
+        name: "Missing WAR fixture",
+        version: "1.0.0",
+        content_scripts: [
+          {
+            matches: ["https://example.test/*"],
+            js: ["content.js"],
+          },
+        ],
+        web_accessible_resources: [
+          {
+            resources: ["z-missing.js", "/a-missing.js", "z-missing.js"],
+            matches: ["https://example.test/*"],
+          },
+        ],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(extensionDir, "content.js"),
+      "document.documentElement.dataset.missingWarFixture = 'ready';",
+    );
+    const outputFile = path.join(outputDir, "missing-war.user.js");
+    const reportFile = path.join(outputDir, "missing-war.compatibility.json");
+
+    const result = await convertExtension({
+      inputDir: extensionDir,
+      outputFile,
+      compatibilityReportFile: reportFile,
+    });
+    const finding = result.compatibility.findings.find(
+      ({ capability }) => capability === "webAccessibleResources",
+    );
+
+    expect(result.success).toBe(true);
+    expect(
+      finding.evidence
+        .filter(({ kind }) => kind === "missing-packaged-resource")
+        .map(({ value }) => value),
+    ).toEqual(["a-missing.js", "z-missing.js"]);
+    expect(finding.description).toContain(
+      'Missing declared packaged web-accessible resources were omitted: "a-missing.js", "z-missing.js".',
+    );
+    expect(finding.description).toContain(
+      "relative URL that may resolve against the current page origin",
+    );
+    expect(result.warnings.join("\n")).toMatch(
+      /partial: webAccessibleResources[\s\S]*"a-missing\.js", "z-missing\.js"/,
+    );
+    expect(JSON.parse(fs.readFileSync(reportFile, "utf8"))).toEqual(
+      result.compatibility,
+    );
+    expect(fs.readFileSync(outputFile, "utf8")).toContain(
+      "missing-packaged-resource",
+    );
+  });
+
   it("rejects an output/report collision before writing either file", async () => {
     const outputFile = path.join(outputDir, "collision.user.js");
 

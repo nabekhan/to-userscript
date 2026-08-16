@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Video Speed Controller runtime fixture</title>
+    <style>
+      body {
+        margin: 24px;
+        font:
+          16px system-ui,
+          sans-serif;
+      }
+
+      .player {
+        position: relative;
+        width: 640px;
+        min-height: 360px;
+        margin-bottom: 24px;
+      }
+
+      video {
+        display: block;
+        width: 640px;
+        height: 360px;
+        background: rgb(28, 31, 36);
+      }
+    </style>
+    <script>
+      (() => {
+        const controlledMedia = new WeakMap();
+
+        function installControlledMedia(media, options = {}) {
+          const state = {
+            currentTime: options.currentTime ?? 20,
+            duration: options.duration ?? 120,
+            playbackRate: options.playbackRate ?? 1,
+            readyState: options.readyState ?? 4,
+          };
+          controlledMedia.set(media, state);
+
+          Object.defineProperties(media, {
+            currentTime: {
+              configurable: true,
+              get: () => state.currentTime,
+              set: (value) => {
+                state.currentTime = Number(value);
+              },
+            },
+            duration: {
+              configurable: true,
+              get: () => state.duration,
+            },
+            playbackRate: {
+              configurable: true,
+              get: () => state.playbackRate,
+              set: (value) => {
+                state.playbackRate = Number(value);
+                media.dispatchEvent(new Event("ratechange"));
+              },
+            },
+            readyState: {
+              configurable: true,
+              get: () => state.readyState,
+            },
+          });
+
+          return media;
+        }
+
+        window.createControlledVideo = (id, options = {}) => {
+          const player = document.createElement("section");
+          player.className = "player";
+          player.dataset.fixturePlayer = id;
+          const video = document.createElement("video");
+          video.id = id;
+          video.controls = true;
+          video.setAttribute("aria-label", `${id} controlled video`);
+          installControlledMedia(video, options);
+          player.appendChild(video);
+          document.body.appendChild(player);
+          return video;
+        };
+
+        window.readControlledMedia = (id) => {
+          const media = document.getElementById(id);
+          const state = controlledMedia.get(media);
+          return state ? { ...state } : null;
+        };
+
+        window.installControlledMedia = installControlledMedia;
+      })();
+    </script>
+  </head>
+  <body>
+    <h1>Deterministic HTML5 video</h1>
+    <section class="player" data-fixture-player="initial-video">
+      <video
+        id="initial-video"
+        controls
+        aria-label="initial controlled video"
+      ></video>
+    </section>
+    <script>
+      window.installControlledMedia(document.getElementById("initial-video"));
+    </script>
+  </body>
+</html>

@@ -5,6 +5,7 @@ const debug = require("debug")("to-userscript:assets");
 const { normalizePath, matchGlobPattern } = require("./utils");
 const {
   isUnsafeExtensionPathError,
+  isSafelyMissingContainedFile,
   resolveContainedFile,
 } = require("./pathSafety");
 const { normalizeManifestResourcePath } = require("./extensionReference");
@@ -299,6 +300,7 @@ class AssetGenerator {
     this.processedFiles = new Set();
     this.processedContent = new Map();
     this.assetsMap = {};
+    this.missingWebAccessibleResources = [];
     this.locale = locale;
 
     this.PROCESSABLE_ASSET_TYPES = {
@@ -869,10 +871,36 @@ class AssetGenerator {
         }
       }
 
-      const matchingFiles = await this.findMatchingFiles(resourcePatterns);
+      const matchingFiles = [];
+      const missingExactResources = [];
+      for (const pattern of resourcePatterns) {
+        const normalizedPattern = normalizeManifestResourcePath(pattern);
+        try {
+          matchingFiles.push(...(await this.findFilesForPattern(pattern)));
+        } catch (error) {
+          if (
+            error?.code === "ENOENT" &&
+            !normalizedPattern.includes("*") &&
+            (await isSafelyMissingContainedFile(
+              this.extensionRoot,
+              normalizedPattern,
+            ))
+          ) {
+            missingExactResources.push(normalizedPattern);
+            continue;
+          }
+          throw error;
+        }
+      }
+      this.missingWebAccessibleResources = [
+        ...new Set([
+          ...this.missingWebAccessibleResources,
+          ...missingExactResources,
+        ]),
+      ].sort((left, right) => left.localeCompare(right));
       debug("Found %d web accessible resource file(s)", matchingFiles.length);
 
-      for (const filePath of matchingFiles) {
+      for (const filePath of [...new Set(matchingFiles)]) {
         const normalizedFilePath = normalizePath(filePath);
 
         try {
@@ -940,6 +968,7 @@ class AssetGenerator {
     this.assetsMap = {};
     this.processedFiles.clear();
     this.processedContent.clear();
+    this.missingWebAccessibleResources = [];
 
     const optionsPath = this.getPagePath(manifest, "options");
     const popupPath = this.getPagePath(manifest, "popup");
@@ -952,6 +981,7 @@ class AssetGenerator {
         assetsMap: { ...this.assetsMap },
         optionsPagePath: popupPagePath,
         popupPagePath: popupPagePath,
+        missingWebAccessibleResources: [...this.missingWebAccessibleResources],
       };
     } else {
       const { optionsPagePath } = await this.processHtmlPage(
@@ -965,6 +995,7 @@ class AssetGenerator {
         assetsMap: { ...this.assetsMap },
         optionsPagePath,
         popupPagePath,
+        missingWebAccessibleResources: [...this.missingWebAccessibleResources],
       };
     }
   }

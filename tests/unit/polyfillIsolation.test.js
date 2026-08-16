@@ -10,6 +10,18 @@ function createSandbox() {
   const document = {
     querySelectorAll: () => [],
   };
+  let adoptedStyleSheets = [];
+  Object.defineProperty(document, "adoptedStyleSheets", {
+    configurable: true,
+    get() {
+      if (this !== document) throw new TypeError("Illegal invocation");
+      return adoptedStyleSheets;
+    },
+    set(value) {
+      if (this !== document) throw new TypeError("Illegal invocation");
+      adoptedStyleSheets = value;
+    },
+  });
   const window = {
     document,
     parent: null,
@@ -37,11 +49,22 @@ function createSandbox() {
   window.self = window;
   document.defaultView = window;
 
+  class FakeMutationObserver {
+    observe(target) {
+      if (target !== document) {
+        throw new TypeError("MutationObserver target is not a native Node");
+      }
+    }
+
+    disconnect() {}
+  }
+
   return {
     Window: FakeWindow,
     window,
     self: window,
     document,
+    MutationObserver: FakeMutationObserver,
     location: { origin: "https://example.test", href: "https://example.test/" },
     GM: {
       setValue: async () => {},
@@ -148,7 +171,9 @@ describe("generated polyfill global isolation", () => {
     expect(extensionGlobal.top).toBe(extensionGlobal);
     expect(extensionGlobal.parent).toBe(extensionGlobal);
     expect(extensionGlobal.frames).toBe(extensionGlobal);
-    expect(extensionGlobal.document.defaultView).toBe(extensionGlobal);
+    expect(extensionGlobal.document).toBe(sandbox.document);
+    expect(extensionGlobal.document.defaultView).toBe(sandbox.window);
+    expect(extensionGlobal.document.defaultView).not.toBe(extensionGlobal);
     expect(extensionGlobal instanceof sandbox.Window).toBe(true);
     expect("URL" in extensionGlobal).toBe(true);
     expect("definitelyMissingFeature" in extensionGlobal).toBe(false);
@@ -157,6 +182,144 @@ describe("generated polyfill global isolation", () => {
     expect(sandbox.window.onload).toBe(handler);
     expect(Reflect.ownKeys(extensionGlobal)).toContain("URL");
   });
+
+  it("preserves native Document identity for Node brand and property receiver checks", async () => {
+    const code = await generateBuildPolyfillString(
+      "userscript",
+      {},
+      { _id: "fixture" },
+    );
+    const sandbox = createSandbox();
+    vm.createContext(sandbox);
+    vm.runInContext(
+      `${code}\nglobalThis.__builtContext = buildPolyfill();`,
+      sandbox,
+    );
+
+    const extensionGlobal = sandbox.__builtContext.globalThis;
+    const observer = new extensionGlobal.MutationObserver(() => {});
+    expect(() => observer.observe(extensionGlobal.document)).not.toThrow();
+
+    const sheet = { name: "fixture-sheet" };
+    expect(() => {
+      extensionGlobal.document.adoptedStyleSheets = [sheet];
+    }).not.toThrow();
+    expect(extensionGlobal.document.adoptedStyleSheets).toEqual([sheet]);
+
+    extensionGlobal.documentOnly = "isolated";
+    expect(sandbox.window.documentOnly).toBeUndefined();
+  });
+
+  it("provides an isolated cancellable idle-callback fallback with deadline data", async () => {
+    const code = await generateBuildPolyfillString(
+      "userscript",
+      {},
+      { _id: "fixture" },
+    );
+    const sandbox = createSandbox();
+    vm.createContext(sandbox);
+    vm.runInContext(
+      `${code}\nglobalThis.__builtContext = buildPolyfill();`,
+      sandbox,
+    );
+
+    const extensionGlobal = sandbox.__builtContext.globalThis;
+    expect(sandbox.window.requestIdleCallback).toBeUndefined();
+    expect(sandbox.window.cancelIdleCallback).toBeUndefined();
+
+    const deadline = await new Promise((resolve) => {
+      const callbackId = extensionGlobal.requestIdleCallback(resolve, {
+        timeout: 0,
+      });
+      expect(callbackId).toBeDefined();
+    });
+    expect(deadline.didTimeout).toBe(true);
+    expect(deadline.timeRemaining()).toBeGreaterThanOrEqual(0);
+    expect(deadline.timeRemaining()).toBeLessThanOrEqual(50);
+
+    let cancelledCallbackRan = false;
+    const cancelledId = extensionGlobal.requestIdleCallback(() => {
+      cancelledCallbackRan = true;
+    });
+    extensionGlobal.cancelIdleCallback(cancelledId);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(cancelledCallbackRan).toBe(false);
+    expect(sandbox.window.requestIdleCallback).toBeUndefined();
+  });
+
+  it("preserves native idle-callback implementations and receivers", async () => {
+    const code = await generateBuildPolyfillString(
+      "userscript",
+      {},
+      { _id: "fixture" },
+    );
+    const sandbox = createSandbox();
+    const callback = () => {};
+    sandbox.window.requestIdleCallback = vi.fn(function (receivedCallback) {
+      expect(this).toBe(sandbox.window);
+      expect(receivedCallback).toBe(callback);
+      return 73;
+    });
+    sandbox.window.cancelIdleCallback = vi.fn(function (callbackId) {
+      expect(this).toBe(sandbox.window);
+      expect(callbackId).toBe(73);
+    });
+    vm.createContext(sandbox);
+    vm.runInContext(
+      `${code}\nglobalThis.__builtContext = buildPolyfill();`,
+      sandbox,
+    );
+
+    const extensionGlobal = sandbox.__builtContext.globalThis;
+    expect(extensionGlobal.requestIdleCallback(callback)).toBe(73);
+    extensionGlobal.cancelIdleCallback(73);
+    expect(sandbox.window.requestIdleCallback).toHaveBeenCalledOnce();
+    expect(sandbox.window.cancelIdleCallback).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["request-only", true, false],
+    ["cancel-only", false, true],
+  ])(
+    "uses one cancellable fallback pair when native idle support is %s",
+    async (_label, hasRequest, hasCancel) => {
+      const code = await generateBuildPolyfillString(
+        "userscript",
+        {},
+        { _id: "fixture" },
+      );
+      const sandbox = createSandbox();
+      if (hasRequest) {
+        sandbox.window.requestIdleCallback = vi.fn((callback) =>
+          setTimeout(callback, 0),
+        );
+      }
+      if (hasCancel) {
+        sandbox.window.cancelIdleCallback = vi.fn(() => {});
+      }
+      vm.createContext(sandbox);
+      vm.runInContext(
+        `${code}\nglobalThis.__builtContext = buildPolyfill();`,
+        sandbox,
+      );
+
+      const extensionGlobal = sandbox.__builtContext.globalThis;
+      let callbackRan = false;
+      const callbackId = extensionGlobal.requestIdleCallback(() => {
+        callbackRan = true;
+      });
+      extensionGlobal.cancelIdleCallback(callbackId);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(callbackRan).toBe(false);
+      if (hasRequest) {
+        expect(sandbox.window.requestIdleCallback).not.toHaveBeenCalled();
+      }
+      if (hasCancel) {
+        expect(sandbox.window.cancelIdleCallback).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it("keeps native top and parent references in a child frame", async () => {
     const code = await generateBuildPolyfillString(
@@ -528,6 +691,87 @@ describe("generated polyfill global isolation", () => {
         changes: { shared: { newValue: 7 } },
       },
     ]);
+  });
+
+  it("supports StorageArea.onChanged with area filtering across contexts", async () => {
+    const code = await generateBuildPolyfillString(
+      "userscript",
+      {},
+      { _id: "fixture" },
+    );
+    const sandbox = createSandbox();
+    const values = new Map();
+    sandbox.GM.setValue = async (key, value) => values.set(key, value);
+    sandbox.GM.getValue = async (key) => values.get(key);
+    sandbox.GM.listValues = async () => [...values.keys()];
+    sandbox.GM.deleteValue = async (key) => values.delete(key);
+    vm.createContext(sandbox);
+    vm.runInContext(
+      `${code}\nglobalThis.__background = buildPolyfill({ isBackground: true }); globalThis.__content = buildPolyfill();`,
+      sandbox,
+    );
+
+    const localEvents = [];
+    const syncEvents = [];
+    const localListener = (changes) => localEvents.push(changes);
+    sandbox.__background.chrome.storage.local.onChanged.addListener(
+      localListener,
+    );
+    sandbox.__background.chrome.storage.sync.onChanged.addListener((changes) =>
+      syncEvents.push(changes),
+    );
+    expect(
+      sandbox.__background.chrome.storage.local.onChanged.hasListener(
+        localListener,
+      ),
+    ).toBe(true);
+    expect(sandbox.__background.chrome.storage.onChanged.hasListeners()).toBe(
+      false,
+    );
+
+    const globalEvents = [];
+    const globalListener = (changes, areaName) =>
+      globalEvents.push({ changes, areaName });
+    sandbox.__background.chrome.storage.onChanged.addListener(globalListener);
+    expect(
+      sandbox.__background.chrome.storage.onChanged.hasListener(globalListener),
+    ).toBe(true);
+
+    await sandbox.__content.chrome.storage.local.set({ localOnly: 1 });
+    await sandbox.__content.chrome.storage.sync.set({ syncOnly: 2 });
+
+    expect(JSON.parse(JSON.stringify(localEvents))).toEqual([
+      { localOnly: { newValue: 1 } },
+    ]);
+    expect(JSON.parse(JSON.stringify(syncEvents))).toEqual([
+      { syncOnly: { newValue: 2 } },
+    ]);
+    expect(JSON.parse(JSON.stringify(globalEvents))).toEqual([
+      {
+        changes: { localOnly: { newValue: 1 } },
+        areaName: "local",
+      },
+      {
+        changes: { syncOnly: { newValue: 2 } },
+        areaName: "sync",
+      },
+    ]);
+
+    sandbox.__background.chrome.storage.local.onChanged.removeListener(
+      localListener,
+    );
+    expect(sandbox.__background.chrome.storage.onChanged.hasListeners()).toBe(
+      true,
+    );
+    sandbox.__background.chrome.storage.onChanged.removeListener(
+      globalListener,
+    );
+    expect(sandbox.__background.chrome.storage.onChanged.hasListeners()).toBe(
+      false,
+    );
+    await sandbox.__content.chrome.storage.local.set({ ignored: true });
+    expect(localEvents).toHaveLength(1);
+    expect(globalEvents).toHaveLength(2);
   });
 
   it("isolates local and sync physical keys, enumeration, and clear", async () => {

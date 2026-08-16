@@ -102,6 +102,66 @@
       }
     },
     {
+      "id": "ublacklist",
+      "name": "uBlacklist",
+      "sizeClass": "large",
+      "kind": "built-zip",
+      "extensionSubdir": ".",
+      "provenance": {
+        "repository": "https://github.com/iorate/ublacklist",
+        "version": "10.0.2",
+        "tag": "v10.0.2",
+        "commit": "7ca658d8936e8b1664bdb3a9bdc26cc0543e69ff",
+        "license": "MIT",
+        "artifact": "official Chrome release asset"
+      },
+      "archive": {
+        "url": "https://github.com/iorate/ublacklist/releases/download/v10.0.2/chrome.zip",
+        "fileName": "ublacklist-chrome-v10.0.2.zip",
+        "sha256": "7c55400589d5298cce75fbecc626196467727a59466d97fd9e690f80d58af1f4"
+      }
+    },
+    {
+      "id": "video-speed-controller",
+      "name": "Video Speed Controller",
+      "sizeClass": "medium",
+      "kind": "built-zip",
+      "extensionSubdir": ".",
+      "provenance": {
+        "repository": "https://github.com/igrigorik/videospeed",
+        "version": "0.11.1",
+        "tag": "v0.11.1",
+        "commit": "8f9bc13cd1d8bad549795da265735159d9e9fad1",
+        "license": "MIT",
+        "artifact": "official release asset"
+      },
+      "archive": {
+        "url": "https://github.com/igrigorik/videospeed/releases/download/v0.11.1/videospeed-0.11.1.zip",
+        "fileName": "videospeed-v0.11.1.zip",
+        "sha256": "511e977c0399afe8f14b724c7fcf4e673e2d648f895bc01a911b25ad84c4f18c"
+      }
+    },
+    {
+      "id": "return-youtube-dislike",
+      "name": "Return YouTube Dislike",
+      "sizeClass": "large",
+      "kind": "built-zip",
+      "extensionSubdir": ".",
+      "provenance": {
+        "repository": "https://github.com/Anarios/return-youtube-dislike",
+        "version": "4.0.4",
+        "tag": "v4.0.4",
+        "commit": "51afbdaee1bf88171ccca587dfede14dcb72a918",
+        "license": "GPL-3.0",
+        "artifact": "official Chrome release asset"
+      },
+      "archive": {
+        "url": "https://github.com/Anarios/return-youtube-dislike/releases/download/v4.0.4/chrome.zip",
+        "fileName": "return-youtube-dislike-chrome-v4.0.4.zip",
+        "sha256": "4cf9d401c81cf52b813141a973450ca704fba7478d4105e2bf4a39454a9d9117"
+      }
+    },
+    {
       "id": "dark-reader",
       "name": "Dark Reader",
       "sizeClass": "large",

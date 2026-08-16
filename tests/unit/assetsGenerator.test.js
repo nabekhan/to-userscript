@@ -150,11 +150,41 @@ describe("AssetGenerator path safety", () => {
     expect(generator.assetsMap["shared.css"]).toBe(first);
   });
 
-  it("fails when an exact declared web-accessible resource is missing", async () => {
+  it("omits safe missing exact web-accessible resources deterministically", async () => {
     await expect(
       generator.processWebAccessibleResources({
-        web_accessible_resources: ["missing.png"],
+        web_accessible_resources: [
+          "z-missing.png",
+          "/a-missing.png",
+          "z-missing.png",
+        ],
       }),
-    ).rejects.toThrow(/web accessible resources[\s\S]*missing\.png/);
+    ).resolves.toBeUndefined();
+
+    expect(generator.assetsMap).toEqual({});
+    expect(generator.missingWebAccessibleResources).toEqual([
+      "a-missing.png",
+      "z-missing.png",
+    ]);
+  });
+
+  it("keeps non-file exact web-accessible resources fatal", async () => {
+    await expect(
+      generator.processWebAccessibleResources({
+        web_accessible_resources: ["assets"],
+      }),
+    ).rejects.toThrow(/not a file/);
+  });
+
+  it("keeps missing paths through an escaping symlink fatal", async () => {
+    const outside = path.join(parent, "outside");
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(root, "outside-link"));
+
+    await expect(
+      generator.processWebAccessibleResources({
+        web_accessible_resources: ["outside-link/missing.png"],
+      }),
+    ).rejects.toThrow(/escapes through a symbolic link/);
   });
 });

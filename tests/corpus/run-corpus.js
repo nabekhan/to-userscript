@@ -447,6 +447,16 @@ async function runProfile(app, prepared, manifest, sourceData, profile) {
     const conversionDurationMs = Math.round(
       performance.now() - conversionStart,
     );
+    const effectiveCompatibility = conversion.compatibility || compatibility;
+    // Asset preparation can add conversion-time evidence (for example, stale
+    // manifest web-accessible-resource declarations). Persist the same enriched
+    // report that is embedded in the exact generated userscript. The initial
+    // analyzer report above remains useful when conversion itself fails.
+    await fs.writeFile(
+      reportFile,
+      `${JSON.stringify(effectiveCompatibility, null, 2)}\n`,
+      "utf8",
+    );
     const generated = await fs.readFile(outputFile, "utf8");
     let syntax;
     try {
@@ -459,7 +469,7 @@ async function runProfile(app, prepared, manifest, sourceData, profile) {
     return {
       profile,
       analysisDurationMs,
-      compatibility: compatibilitySummary(compatibility),
+      compatibility: compatibilitySummary(effectiveCompatibility),
       conversion: {
         status: "succeeded",
         durationMs: conversionDurationMs,
