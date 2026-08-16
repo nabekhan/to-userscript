@@ -10,6 +10,11 @@ function extensionArchive() {
           name: "Local UI fixture",
           version: "1.0.0",
           description: "A browser-only conversion fixture",
+          host_permissions: [
+            "https://*.reddit.com/*",
+            "https://*.redd.it/*",
+            "https://accounts.google.com/signin/oauth",
+          ],
           content_scripts: [
             {
               matches: ["https://example.com/*"],
@@ -26,6 +31,35 @@ function extensionArchive() {
   );
 }
 
+async function expectReportToFitViewport(page) {
+  const geometry = await page.locator("#results-panel").evaluate((panel) => {
+    const documentElement = document.documentElement;
+    const heading = panel.querySelector(".results-heading");
+    const list = panel.querySelector("#diagnostics-list");
+    const listRect = list.getBoundingClientRect();
+    return {
+      documentFits: documentElement.scrollWidth <= documentElement.clientWidth,
+      headingFits: heading.scrollWidth <= heading.clientWidth,
+      listFits: list.scrollWidth <= list.clientWidth,
+      panelFits: panel.scrollWidth <= panel.clientWidth,
+      rowsFit: [...list.children].every((row) => {
+        const rowRect = row.getBoundingClientRect();
+        return (
+          rowRect.left >= listRect.left - 0.5 &&
+          rowRect.right <= listRect.right + 0.5
+        );
+      }),
+    };
+  });
+  expect(geometry).toEqual({
+    documentFits: true,
+    headingFits: true,
+    listFits: true,
+    panelFits: true,
+    rowsFit: true,
+  });
+}
+
 test("converts locally, shows diagnostics, and exports both artifacts", async ({
   page,
 }) => {
@@ -40,6 +74,7 @@ test("converts locally, shows diagnostics, and exports both artifacts", async ({
   await expect(
     page.getByRole("heading", { name: "Turn an extension into a userscript." }),
   ).toBeVisible();
+  await expect(page.locator("body")).toHaveCSS("margin", "0px");
   await expect(page.getByText("Your files stay local")).toBeVisible();
   await expect(page.getByLabel("Conversion target")).toContainText(
     "Userscripts for Safari",
@@ -58,8 +93,12 @@ test("converts locally, shows diagnostics, and exports both artifacts", async ({
     page.getByText("sourceExecution", { exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText("1 required item", { exact: true }),
+    page.getByText("2 required items", { exact: true }),
   ).toBeVisible();
+
+  await expectReportToFitViewport(page);
+  await page.setViewportSize({ width: 320, height: 800 });
+  await expectReportToFitViewport(page);
 
   const reportDownload = page.waitForEvent("download");
   await page.getByRole("button", { name: "Download report" }).click();

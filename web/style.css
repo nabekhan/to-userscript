@@ -760,11 +760,15 @@ button:disabled {
 }
 
 .diagnostics-list {
+  min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 
 .diagnostic {
+  min-width: 0;
+  max-width: 100%;
   padding: 13px;
   display: flex;
   gap: 11px;
@@ -1003,6 +1007,12 @@ footer p {
   .panel {
     padding: 23px 17px;
     border-radius: 20px;
+  }
+
+  .results-heading {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 12px;
   }
 
   .drop-zone {

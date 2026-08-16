@@ -1,4 +1,3 @@
-import "./style.css";
 import { BROWSER_ARCHIVE_LIMITS } from "../src/browser/archive.js";
 
 const elements = {
